@@ -1927,3 +1927,27 @@ body .about-root .update-banner-body {
   background: color-mix(in srgb, var(--m-blue) 75%, transparent);
   pointer-events: none;
 }
+
+/* Mobile v2 nodes page: header probe button, more emphasis button, and more popover menu */
+.m-node-probe-btn {
+  color: color-mix(in srgb, var(--m-blue) 78%, var(--m-bg));
+}
+.m-node-more-btn {
+  background: var(--m-blue);
+  color: #fff;
+}
+.m-node-more-menu {
+  background: var(--m-elev);
+  border: 1px solid var(--m-edge);
+  box-shadow: var(--m-card-shadow), var(--m-nav-shadow);
+  transform-origin: top right;
+}
+.m-node-more-item + .m-node-more-item {
+  border-top: 0.5px solid var(--m-line);
+}
+@media (prefers-reduced-motion: reduce) {
+  .m-node-more-menu {
+    transition: none;
+    animation: none;
+  }
+}
