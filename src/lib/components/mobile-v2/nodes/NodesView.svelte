@@ -247,7 +247,7 @@
 		<div class="relative flex h-[48px] items-center justify-end">
 			<h1 class="pointer-events-none absolute left-1/2 -translate-x-1/2 truncate text-center text-[17px] leading-[22px] font-semibold tracking-[-0.015em] text-m-text">节点</h1>
 
-			<div class="flex h-8 shrink-0 items-center gap-2.5">
+			<div class="-mt-[1.5px] -mr-[7px] flex h-[30px] shrink-0 items-center gap-[5px]">
 				<button
 					data-slot="surface-button"
 					data-mobile-compact=""
@@ -255,7 +255,7 @@
 					type="button"
 					aria-label={mobileApp.probe.running ? '停止测速' : '全部测速'}
 					aria-pressed={mobileApp.probe.running}
-					class="m-node-probe-btn relative z-10 grid h-8 w-8 place-items-center rounded-full after:absolute after:-inset-1.5 after:content-[''] active:bg-m-fill focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-m-blue"
+					class="m-node-header-btn m-node-probe-btn relative z-10 grid size-[30px] place-items-center rounded-full"
 					onclick={() => {
 						moreMenuOpen = false;
 						if (mobileApp.probe.running) {
@@ -265,18 +265,12 @@
 						}
 					}}
 				>
-					<span
-						class="grid size-[28px] place-items-center rounded-full {mobileApp.probe.running
-							? 'bg-m-blue-soft text-m-blue'
-							: ''}"
+					<Zap
+						size={21}
+						strokeWidth={1.75}
+						class={mobileApp.probe.running ? 'animate-pulse' : ''}
 						aria-hidden="true"
-					>
-						<Zap
-							size={20}
-							strokeWidth={1.75}
-							class={mobileApp.probe.running ? 'animate-pulse' : ''}
-						/>
-					</span>
+					/>
 				</button>
 
 				<div class="relative">
@@ -289,12 +283,17 @@
 						aria-haspopup="menu"
 						aria-expanded={moreMenuOpen}
 						aria-controls={moreMenuOpen ? 'nodes-more-menu' : undefined}
-						class="m-node-more-btn relative z-40 grid size-7 place-items-center rounded-full transition-transform duration-150 after:absolute after:-inset-2 after:content-[''] active:scale-[0.94] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-m-blue"
+						class="m-node-header-btn m-node-more-btn relative z-40 grid size-[30px] place-items-center rounded-full"
 						onclick={() => {
 							moreMenuOpen = !moreMenuOpen;
 						}}
 					>
-						<Ellipsis size={16} strokeWidth={2.25} aria-hidden="true" />
+						<Ellipsis
+							size={21}
+							strokeWidth={2}
+							fill="currentColor"
+							aria-hidden="true"
+						/>
 					</button>
 
 					<NodesMoreMenu

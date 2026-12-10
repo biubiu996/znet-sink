@@ -71,7 +71,7 @@
 		role="menu"
 		aria-label="更多操作"
 		transition:popoverTransition
-		class="m-node-more-menu absolute top-[calc(100%+8px)] right-0 z-40 w-[148px] max-w-[calc(100vw-32px)] overflow-hidden rounded-[14px]"
+		class="m-node-more-menu absolute top-[calc(100%+8px)] right-[7px] z-40 w-[156px] max-w-[calc(100vw-32px)] overflow-hidden rounded-[14px]"
 	>
 		<button
 			data-slot="surface-button"
@@ -79,17 +79,19 @@
 			role="menuitem"
 			aria-label="节点排序"
 			data-active={sortActive ? '' : undefined}
-			class="m-node-more-item flex min-h-[46px] w-full items-center gap-2.5 px-3.5 text-left text-[15px] leading-[20px] transition-colors active:bg-m-fill focus-visible:bg-m-fill focus-visible:outline-none {sortActive
-				? 'font-medium text-m-blue-text'
-				: 'font-normal text-m-text'}"
+			class="m-node-more-item flex min-h-[46px] w-full items-center gap-3 px-4 text-left text-[16px] leading-[22px] font-normal tracking-normal {sortActive
+				? 'text-m-blue-text'
+				: 'text-m-text'}"
 			onclick={() => handleSelect(onSort)}
 		>
-			<ArrowUpDown
-				size={18}
-				strokeWidth={1.75}
-				class="flex-none {sortActive ? 'text-m-blue' : 'text-m-sub'}"
+			<span
+				class="grid w-5 flex-none place-items-center {sortActive
+					? 'text-m-blue-text'
+					: 'm-node-more-icon'}"
 				aria-hidden="true"
-			/>
+			>
+				<ArrowUpDown size={18} strokeWidth={1.75} />
+			</span>
 			<span class="min-w-0 flex-1 truncate">排序</span>
 			{#if sortActive}
 				<span class="size-1.5 flex-none rounded-full bg-m-blue" aria-hidden="true"></span>
@@ -101,10 +103,12 @@
 			type="button"
 			role="menuitem"
 			aria-label="搜索节点"
-			class="m-node-more-item flex min-h-[46px] w-full items-center gap-2.5 px-3.5 text-left text-[15px] leading-[20px] font-normal text-m-text transition-colors active:bg-m-fill focus-visible:bg-m-fill focus-visible:outline-none"
+			class="m-node-more-item flex min-h-[46px] w-full items-center gap-3 px-4 text-left text-[16px] leading-[22px] font-normal tracking-normal text-m-text"
 			onclick={() => handleSelect(onSearch)}
 		>
-			<Search size={18} strokeWidth={1.75} class="flex-none text-m-sub" aria-hidden="true" />
+			<span class="m-node-more-icon grid w-5 flex-none place-items-center" aria-hidden="true">
+				<Search size={18} strokeWidth={1.75} />
+			</span>
 			<span class="min-w-0 flex-1 truncate">搜索</span>
 		</button>
 
@@ -113,10 +117,12 @@
 			type="button"
 			role="menuitem"
 			aria-label="添加配置"
-			class="m-node-more-item flex min-h-[46px] w-full items-center gap-2.5 px-3.5 text-left text-[15px] leading-[20px] font-normal text-m-text transition-colors active:bg-m-fill focus-visible:bg-m-fill focus-visible:outline-none"
+			class="m-node-more-item flex min-h-[46px] w-full items-center gap-3 px-4 text-left text-[16px] leading-[22px] font-normal tracking-normal text-m-text"
 			onclick={() => handleSelect(onAdd)}
 		>
-			<Plus size={18} strokeWidth={1.75} class="flex-none text-m-sub" aria-hidden="true" />
+			<span class="m-node-more-icon grid w-5 flex-none place-items-center" aria-hidden="true">
+				<Plus size={18} strokeWidth={1.75} />
+			</span>
 			<span class="min-w-0 flex-1 truncate">添加</span>
 		</button>
 	</div>
