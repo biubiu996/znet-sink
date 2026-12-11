@@ -30,6 +30,8 @@ impl Echo {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
                         thread::spawn(move || {
+                            // macOS accepts nonblocking streams from this listener.
+                            socket.set_nonblocking(false).unwrap();
                             socket
                                 .set_read_timeout(Some(Duration::from_secs(2)))
                                 .unwrap();
