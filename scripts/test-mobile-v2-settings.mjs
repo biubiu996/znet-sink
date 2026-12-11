@@ -6,10 +6,53 @@ import { test } from 'node:test';
 
 register('./lib-alias-loader.mjs', import.meta.url);
 
+const {
+  filterProjectedRules,
+  projectActiveProfileRules,
+  resolveRuleDetailBinding,
+  resolveRuleEffectivePolicy,
+} = await import('../src/lib/features/mobile-v2/rules-projection.ts');
+
 const stateSrc = readFileSync('src/lib/features/mobile-v2/state.svelte.ts', 'utf8');
 const coreSrc = readFileSync('src/lib/services/core.ts', 'utf8');
 const dnsConfigSrc = readFileSync('src/lib/services/dns-config.ts', 'utf8');
 const bypassDefaults = JSON.parse(readFileSync('src/lib/constants/bypass-defaults.json', 'utf8'));
+
+test('mobile route rules use only the explicitly active config, not the rule-set catalog', () => {
+  const content = {
+    route: {
+      rules: [
+        { condition: { type: 'domain', values: ['one.example.net', 'two.example.net'] }, action: { type: 'route', outbound: 'Media' } },
+        { enabled: false, condition: { type: 'domain', values: ['skipped.example.net'] }, action: { type: 'reject' } },
+      ],
+      final: { type: 'route', outbound: 'direct' },
+    },
+  };
+  const profile = { id: 'primary', name: 'Primary', active: true, content, updatedAtUnixMs: 1 };
+  const inactive = { ...profile, id: 'inactive', active: false };
+  const ruleSets = [{ id: 'catalog', name: 'Unreferenced asset', commonBinding: { action: 'reject' } }];
+
+  const noActive = projectActiveProfileRules({ configs: [inactive], activeProfile: inactive, ruleSets });
+  assert.equal(noActive.sourceKind, 'no-active-profile');
+  assert.deepEqual(noActive.rules, []);
+  assert.equal(projectActiveProfileRules({ configs: [{ ...profile, content: null }] }).sourceKind, 'profile-unreadable');
+
+  const projection = projectActiveProfileRules({ configs: [inactive, profile], ruleSets });
+  assert.equal(projection.profileId, 'primary');
+  assert.equal(projection.explicitRuleCount, 1);
+  assert.equal(projection.rules.length, 2);
+  assert.equal(projection.finalRule?.policy, 'direct');
+  const [rule] = projection.explicitRules;
+  assert.equal(rule.primaryMatch, 'one.example.net');
+  assert.deepEqual(filterProjectedRules(projection.rules, 'all', 'two.example.net'), [rule]);
+  assert.equal(resolveRuleEffectivePolicy(rule, [{ name: 'Media', selected: 'direct', members: ['direct'] }]).effectivePolicy, 'direct');
+
+  const params = { ruleKey: rule.ruleKey, profileId: projection.profileId, snapshotRevision: projection.snapshotRevision };
+  assert.equal(resolveRuleDetailBinding(projection, params).status, 'matched');
+  const changed = projectActiveProfileRules({ configs: [{ ...profile, updatedAtUnixMs: 2 }] });
+  assert.equal(changed.explicitRules[0].ruleKey, rule.ruleKey);
+  assert.equal(resolveRuleDetailBinding(changed, params).status, 'stale');
+});
 
 function loadPureCoreMappers() {
   const mapStart = coreSrc.indexOf('export function mapProxyModeStatus(');
@@ -3102,11 +3145,9 @@ test('Merged 2A, Site ICO, 32-char limit, sing-box UpdateView, and Dual-Audit Fr
   // 7. Portless connections: never render trailing colon when port is absent or <= 0
   const connRequestCardSrc = readFileSync('src/lib/components/mobile-v2/connections/ConnectionRequestCard.svelte', 'utf8');
   const connDetailSrc = readFileSync('src/lib/components/mobile-v2/connections/ConnectionDetailView.svelte', 'utf8');
-  const ruleDetailSrc = readFileSync('src/lib/components/mobile-v2/rules/RuleDetailView.svelte', 'utf8');
   for (const [name, src] of [
     ['ConnectionRequestCard', connRequestCardSrc],
     ['ConnectionDetailView', connDetailSrc],
-    ['RuleDetailView', ruleDetailSrc],
   ]) {
     assert.match(src, /typeof [^&]+port === 'number' && [^}]+port > 0/, `${name} must guard port > 0 before rendering colon`);
   }
@@ -6684,7 +6725,8 @@ test('Audit-sol fixes #3-#8: focus ring, WCAG contrast tokens, disabled children
 
   // #6: Compact filter chips prevent wrapped pseudo-element vertical overlap (6px + 6px <= 12px gap-y-3)
   assert.match(logsViewSrc, /flex-wrap gap-x-2 gap-y-3 px-4 pt-1\.5 pb-3/);
-  assert.match(rulesViewSrc, /flex-wrap items-center gap-x-1\.5 gap-y-3 px-4 pt-2 pb-2\.5/);
+  assert.match(rulesViewSrc, /aria-label="按分流动作筛选规则"\s+class="[^"\n]*flex-wrap[^"\n]*gap-y-3\b/);
+  assert.match(rulesViewSrc, /data-mobile-compact=""[\s\S]*?class="[^"\n]*after:-inset-y-1\.5\b/);
 
   // #7: ConnectionRequestCard uses real hop resolution and connections-stage preserves region fallback
   const connReqCardSrc = readFileSync('src/lib/components/mobile-v2/connections/ConnectionRequestCard.svelte', 'utf8');

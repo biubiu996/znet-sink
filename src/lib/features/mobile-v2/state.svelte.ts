@@ -119,9 +119,15 @@ import type {
   MobileNodeItem,
   MobilePolicyGroup,
   MobileProfileItem,
-  MobileRuleItem,
 } from './demo-data';
 import { mobileNav } from './navigation.svelte';
+import {
+  countProjectedRulesByPolicy,
+  createEmptyRulesProjection,
+  projectActiveProfileRules,
+  projectDemoRules,
+  type MobileRulePolicy,
+} from './rules-projection';
 import { trafficGateway } from '$lib/features/traffic/client';
 import {
   classifyProbeFailure,
@@ -2767,6 +2773,15 @@ async function invokeMobileSaveEffectiveDnsCas(
 
 const DEV_DEMO_ALLOWED = import.meta.env.DEV;
 
+interface RulesViewState {
+  activeView: 'groups' | 'routes';
+  groupQuery: string;
+  routeQuery: string;
+  policyFilter: 'all' | MobileRulePolicy;
+  visibleRouteCount: number;
+  scrollTop: number;
+}
+
 class MobileV2AppStore {
   readonly canToggleDemo = DEV_DEMO_ALLOWED;
   readonly sniffingSupported = true;
@@ -2981,7 +2996,12 @@ class MobileV2AppStore {
   }
   nodes = $state<MobileNodeItem[]>([]);
   groups = $state<MobilePolicyGroup[]>([]);
-  rules = $state<MobileRuleItem[]>([]);
+  rulesProjection = $state.raw(createEmptyRulesProjection());
+  rulesLoadState = $state<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  rulesLoadError = $state<string | null>(null);
+  rulesLoadWarning = $state<string | null>(null);
+  private rulesRefreshSeq = 0;
+  private rulesViewStates = new Map<number, RulesViewState>();
   connections = $state<MobileConnectionItem[]>([]);
   logs = $state<MobileLogItem[]>([]);
   activeGroupName = $state('自动选择');
@@ -3137,7 +3157,10 @@ class MobileV2AppStore {
         latencyHistory: [...n.latencyHistory],
       }));
       this.groups = demo.DEMO_GROUPS.map((g) => ({ ...g, members: [...g.members] }));
-      this.rules = demo.DEMO_RULES.map((r) => ({ ...r }));
+      this.rulesProjection = projectDemoRules(demo.DEMO_RULES, this.explicitActiveProfile?.name);
+      this.rulesLoadState = 'ready';
+      this.rulesLoadError = null;
+      this.rulesLoadWarning = null;
       this.demoBaseConnections = demo.DEMO_CONNECTIONS.map((c) => ({ ...c }));
       this.connections = demo.getDemoConnectionsForMode(
         this.demoProxyMode,
@@ -3168,6 +3191,7 @@ class MobileV2AppStore {
 
   setDemoMode(enabled: boolean) {
     if (!DEV_DEMO_ALLOWED) return;
+    ++this.rulesRefreshSeq;
     this.demoMode = enabled;
     this.inlineStatusHint = null;
     if (browser) {
@@ -3182,7 +3206,10 @@ class MobileV2AppStore {
       this.profiles = [];
       this.nodes = [];
       this.groups = [];
-      this.rules = [];
+      this.rulesProjection = createEmptyRulesProjection();
+      this.rulesLoadState = 'idle';
+      this.rulesLoadError = null;
+      this.rulesLoadWarning = null;
       this.connections = [];
       this.logs = [];
       this.dnsAppConfig = undefined;
@@ -3350,6 +3377,21 @@ class MobileV2AppStore {
 
   get activeProfile(): MobileProfileItem | undefined {
     return this.profiles.find((p) => p.active) ?? this.profiles[0];
+  }
+
+  get explicitActiveProfile(): MobileProfileItem | undefined {
+    return this.profiles.find((p) => p.active);
+  }
+
+  getRulesViewState(routeKey: number) {
+    return this.rulesViewStates.get(routeKey);
+  }
+
+  saveRulesViewState(routeKey: number, state: RulesViewState) {
+    this.rulesViewStates.delete(routeKey);
+    this.rulesViewStates.set(routeKey, state);
+    const oldest = this.rulesViewStates.keys().next();
+    if (this.rulesViewStates.size > 16 && !oldest.done) this.rulesViewStates.delete(oldest.value);
   }
 
   get currentNode(): MobileNodeItem | undefined {
@@ -3557,16 +3599,8 @@ class MobileV2AppStore {
     return { total, proxy: Math.max(0, total - direct), direct };
   }
 
-  get ruleCounts(): { total: number; auto: number; direct: number; reject: number } {
-    let auto = 0;
-    let direct = 0;
-    let reject = 0;
-    for (const r of this.rules) {
-      if (r.policy === 'direct') direct++;
-      else if (r.policy === 'reject') reject++;
-      else auto++;
-    }
-    return { total: this.rules.length, auto, direct, reject };
+  get ruleCounts() {
+    return countProjectedRulesByPolicy(this.rulesProjection.explicitRules, this.groups);
   }
 
   get selectedBypassPackageSet(): Set<string> {
@@ -3932,6 +3966,9 @@ class MobileV2AppStore {
     }
     const epoch = this.liveSessionEpoch;
     const platformSeq = ++this.platformRequestSeq;
+    const rulesSeq = ++this.rulesRefreshSeq;
+    this.rulesLoadState = 'loading';
+    this.rulesLoadError = null;
     this.loading = true;
     try {
       const [
@@ -4001,33 +4038,35 @@ class MobileV2AppStore {
       }
 
       const subs = subRes.status === 'fulfilled' ? subRes.value : null;
-      if (profRes.status === 'fulfilled') {
-        this.profiles = mergeProxyConfigsWithSubscriptions({
-          configs: profRes.value,
-          subscriptions: subs,
-          previousProfiles: this.profiles,
-          activeNodeCount: this.nodes.length,
-        });
+      // The profile list also contains configuration content. Commit only the latest
+      // list response, independently of the connection polling epoch.
+      if (rulesSeq === this.rulesRefreshSeq) {
+        if (profRes.status === 'fulfilled') {
+          this.profiles = mergeProxyConfigsWithSubscriptions({
+            configs: profRes.value,
+            subscriptions: subs,
+            previousProfiles: this.profiles,
+            activeNodeCount: this.nodes.length,
+          });
+          this.rulesProjection = projectActiveProfileRules({
+            configs: profRes.value,
+            activeProfile: this.explicitActiveProfile,
+            ruleSets: ruleRes.status === 'fulfilled' ? ruleRes.value : [],
+          });
+          this.rulesLoadState = 'ready';
+          this.rulesLoadWarning = ruleRes.status === 'rejected'
+            ? '部分规则集条目信息未能加载，仅显示配置中的原始标签。'
+            : null;
+        } else {
+          this.rulesProjection = createEmptyRulesProjection();
+          this.rulesLoadState = 'error';
+          this.rulesLoadError = formatMobileErrorMessage(profRes.reason, '读取当前配置规则失败，请稍后重试');
+          this.rulesLoadWarning = null;
+        }
       }
 
       // Sync nodes & groups from guiState
       this.syncNodesFromGuiState();
-
-      if (ruleRes.status === 'fulfilled') {
-        this.rules = ruleRes.value.slice(0, 60).map((rs) => {
-          const action = rs.commonBinding?.action;
-          const policy: 'auto' | 'direct' | 'reject' =
-            action === 'direct' ? 'direct' : action === 'reject' ? 'reject' : 'auto';
-          return {
-            id: rs.id,
-            type: 'RULE-SET',
-            match: rs.name,
-            outbound: policy === 'direct' ? '直连' : policy === 'reject' ? '拒绝' : '自动选择',
-            policy,
-            hitCount: rs.editableRuleCount ?? 0,
-          };
-        });
-      }
 
       if (connRes.status === 'fulfilled') {
         if (
@@ -4053,8 +4092,16 @@ class MobileV2AppStore {
         });
       }
     } finally {
-      this.loading = false;
-      this.initialized = true;
+      if (rulesSeq === this.rulesRefreshSeq || this.demoMode) {
+        if (rulesSeq === this.rulesRefreshSeq && this.rulesLoadState === 'loading') {
+          this.rulesProjection = createEmptyRulesProjection();
+          this.rulesLoadState = 'error';
+          this.rulesLoadError = '读取当前配置规则失败，请稍后重试';
+          this.rulesLoadWarning = null;
+        }
+        this.loading = false;
+        this.initialized = true;
+      }
     }
   }
 

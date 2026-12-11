@@ -9,6 +9,11 @@
 	import { mobileNav } from '$lib/features/mobile-v2/navigation.svelte';
 	import { mobileApp } from '$lib/features/mobile-v2/state.svelte';
 	import {
+		resolveRuleDetailBinding,
+		resolveRuleEffectivePolicy,
+		type ProjectedRouteRule,
+	} from '$lib/features/mobile-v2/rules-projection';
+	import {
 		STATIC_EXIT_MODES,
 		STATIC_EXIT_PROTOCOLS,
 		STATIC_EXIT_RELAY_STRATEGIES,
@@ -68,10 +73,16 @@
 	let customDomains = $state(initial.customDomains);
 	let expandedProxyId = $state<string | null>(null);
 	let showPassword = $state(false);
-	let previewRuleId = $state<string | null>(null);
+	let previewBinding = $state<{ ruleKey: string; profileId?: string; snapshotRevision: string }>();
 	let rulesTrigger = $state<HTMLButtonElement>();
 	let restoreRulesFocus = false;
-	const previewRule = $derived(mobileApp.rules.find((rule) => rule.id === previewRuleId));
+	const previewOutbound = $derived.by(() => {
+		if (!previewBinding) return null;
+		const binding = resolveRuleDetailBinding(mobileApp.rulesProjection, previewBinding);
+		return binding.status === 'matched'
+			? resolveRuleEffectivePolicy(binding.rule, mobileApp.groups).listOutboundLabel
+			: null;
+	});
 
 	$effect(() => {
 		if (pickingRule) {
@@ -263,8 +274,12 @@
 		mobileNav.open('rules', { picker: 'static-exit' });
 	}
 
-	function handlePickRule(id: string) {
-		previewRuleId = id;
+	function handlePickRule(rule: ProjectedRouteRule) {
+		previewBinding = {
+			ruleKey: rule.ruleKey,
+			profileId: mobileApp.rulesProjection.profileId ?? undefined,
+			snapshotRevision: mobileApp.rulesProjection.snapshotRevision,
+		};
 		mobileNav.back();
 	}
 
@@ -613,7 +628,7 @@
 			>
 				<span class="shrink-0 text-[16px] leading-[22px] text-m-text">选择规则出口</span>
 				<span class="flex min-w-0 items-center gap-1.5 text-[14px] leading-[20px] text-m-blue-text">
-					<span class="truncate">{previewRule ? `预览：${previewRule.outbound}` : '规则页'}</span>
+					<span class="truncate">{previewOutbound ? `预览：${previewOutbound}` : '规则页'}</span>
 					<ChevronRight size={16} strokeWidth={2} class="shrink-0" aria-hidden="true" />
 				</span>
 			</button>

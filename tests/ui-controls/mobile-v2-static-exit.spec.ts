@@ -38,10 +38,15 @@ test('chained relay and scope stay grouped; picking a rule previews its outlet w
   await seedStaticExitDraft(page);
   await openMobileMenusFixture(page, {
     route: 'static-exit-proxy',
-    ruleSets: [
-      { id: 'rule-1', name: '测试直连规则', commonBinding: { action: 'direct' } },
-      { id: 'rule-2', name: '测试拒绝规则', commonBinding: { action: 'reject' } },
-    ],
+    profileRoute: {
+      rules: [
+        { condition: { type: 'domain', values: ['allow.example.net'] }, action: { type: 'direct' } },
+        { condition: { type: 'domain', values: ['blocked.example.net'] }, action: { type: 'reject' } },
+        { condition: { type: 'domain', values: ['resolve.example.net'] }, action: { type: 'hijack-dns' } },
+      ],
+      final: { type: 'route', outbound: 'Fallback' },
+    },
+    ruleSets: [{ id: 'catalog-only', name: '仅规则集资产', commonBinding: { action: 'direct' } }],
   });
   const mode = page.getByRole('button', { name: '出口模式', exact: true });
   const card = mode.locator('xpath=ancestor::*[@data-slot="card"][1]');
@@ -58,8 +63,15 @@ test('chained relay and scope stay grouped; picking a rule previews its outlet w
   const rulesLink = card.getByRole('button', { name: /^选择规则出口/ });
   await rulesLink.click();
   await expect(page.getByRole('heading', { name: '选择规则出口' })).toBeVisible();
-  await expect(page.getByRole('button', { name: /^测试拒绝规则/ })).toBeDisabled();
-  await page.getByRole('button', { name: /^测试直连规则/ }).click();
+  await expect(page.getByRole('group', { name: '规则视图切换' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^blocked\.example\.net/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /^resolve\.example\.net/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /仅规则集资产/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /^其余流量/ })).toBeEnabled();
+  const search = page.getByRole('searchbox', { name: '搜索路由规则' });
+  await search.fill('allow');
+  await expect(page.getByRole('button', { name: /^blocked\.example\.net/ })).toHaveCount(0);
+  await page.getByRole('button', { name: /^allow\.example\.net/ }).click();
   await expect(rulesLink).toHaveAccessibleName(/预览：直连/);
   await expect(rulesLink).toBeFocused();
   await expect(scope).toHaveText('仅 AI 服务');

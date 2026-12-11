@@ -14,6 +14,8 @@ export interface MobileMenusFixtureOptions {
   routeParams?: Record<string, string>;
   sheet?: Record<string, unknown>;
   ruleSets?: Array<{ id: string; name: string; commonBinding?: { action: 'direct' | 'reject' } }>;
+  profileRoute?: { rules: Array<Record<string, unknown>>; final?: Record<string, unknown> };
+  policyGroups?: Array<Record<string, unknown>>;
 }
 
 export const LONG_PROFILE_NAME = '机场订阅 · 香港 / 新加坡 / 日本 / 美国 多地区高速线路（每日更新）';
@@ -42,7 +44,7 @@ export async function openMobileMenusFixture(page: Page, options: MobileMenusFix
   const opts = { theme: 'light' as MobileMenuTheme, desktopDark: false, width: 390, height: 800, ...options };
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.setViewportSize({ width: opts.width, height: opts.height });
-  await page.addInitScript(({ longName, theme, ruleSets }) => {
+  await page.addInitScript(({ longName, theme, ruleSets, profileRoute, policyGroups }) => {
     try {
       window.localStorage.setItem('zero_mobile_v2_onboarding_enabled', 'false');
       window.localStorage.setItem('zero.mobile.theme', theme);
@@ -51,7 +53,7 @@ export async function openMobileMenusFixture(page: Page, options: MobileMenusFix
     }
     const now = Date.now();
     const profiles = [
-      { id: 'prof-1', name: '日常订阅', format: 'zero', active: true, updatedAtUnixMs: now, createdAtUnixMs: now, content: { outbounds: [] } },
+      { id: 'prof-1', name: '日常订阅', format: 'zero', active: true, updatedAtUnixMs: now, createdAtUnixMs: now, content: { outbounds: [], route: profileRoute } },
       { id: 'prof-2', name: longName, format: 'zero', active: false, updatedAtUnixMs: now, createdAtUnixMs: now, content: { outbounds: [] } },
       { id: 'prof-3', name: '备用本地配置', format: 'zero', active: false, updatedAtUnixMs: now, createdAtUnixMs: now, content: { outbounds: [] } },
     ];
@@ -138,11 +140,12 @@ export async function openMobileMenusFixture(page: Page, options: MobileMenusFix
           case 'subscription_list':
           case 'plugins_list':
           case 'gui_list_rules':
+          case 'gui_proxy_nodes':
+            return [];
           case 'gui_list_policy_groups':
           case 'gui_policy_groups':
           case 'gui_config_policy_groups':
-          case 'gui_proxy_nodes':
-            return [];
+            return policyGroups;
           case 'rule_set_list':
             return ruleSets;
           default:
@@ -150,7 +153,10 @@ export async function openMobileMenusFixture(page: Page, options: MobileMenusFix
         }
       },
     };
-  }, { longName: LONG_PROFILE_NAME, theme: opts.theme, ruleSets: opts.ruleSets ?? [] });
+  }, {
+    longName: LONG_PROFILE_NAME, theme: opts.theme, ruleSets: opts.ruleSets ?? [],
+    profileRoute: opts.profileRoute, policyGroups: opts.policyGroups ?? [],
+  });
 
   await page.goto('/mobile-v2-ui-polish.html?view=shell-toast');
   await expect(page.locator('[data-fixture-ready="true"]')).toBeVisible();

@@ -633,9 +633,14 @@
 					<!-- Keep the unsaved editor mounted while its child picker is active. -->
 					<StaticExitProxyView pickingRule={pickingStaticExitRule} />
 				{:else if activeRoute.page === 'rules'}
-					<RulesView />
+					<RulesView routeKey={activeRoute.key} />
 				{:else if activeRoute.page === 'rule-detail'}
-					<RuleDetailView ruleId={activeRoute.params?.ruleId} />
+					<RuleDetailView
+						ruleKey={activeRoute.params?.ruleKey}
+						ruleId={activeRoute.params?.ruleId}
+						profileId={activeRoute.params?.profileId}
+						snapshotRevision={activeRoute.params?.snapshotRevision}
+					/>
 				{:else if activeRoute.page === 'connection-app-requests'}
 					<ConnectionAppRequestsView
 						appKey={activeRoute.params?.appKey}
