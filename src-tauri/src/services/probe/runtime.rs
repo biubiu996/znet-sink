@@ -138,30 +138,27 @@ impl ProbeRuntime {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
         let pending: usize = controls.values().map(|v| v.targets.len()).sum();
-        // Idempotent repeats must work even when the queue is full.
-        let mut seen = std::collections::HashSet::new();
-        let tags: Vec<_> = request
-            .target_tags
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && seen.insert(*s))
-            .collect();
-        let existing = jobs.list_probe_jobs(None).iter().any(|j| {
-            !j.state.is_terminal()
-                && &j.scope == scope
-                && j.kind == request.kind
-                && j.target_tags
-                    .iter()
-                    .map(String::as_str)
-                    .eq(tags.iter().copied())
-        });
-        if !existing && pending.saturating_add(tags.len()) > MAX_PENDING_TARGETS {
-            return Err(crate::client_core::ClientCoreError {
-                code: "probe_queue_full".into(),
-                message: format!(
-                    "测速队列已满，最多保留 {MAX_PENDING_TARGETS} 个目标；请等待或取消排队任务"
-                ),
-            });
+        // Normalization can only shrink a batch. When the upper bound fits,
+        // let the job owner normalize it once. Near capacity, repeats still
+        // bypass admission without cloning the retained job history.
+        if pending.saturating_add(request.target_tags.len()) > MAX_PENDING_TARGETS {
+            let mut seen = std::collections::HashSet::new();
+            let tags: Vec<_> = request
+                .target_tags
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && seen.insert(*s))
+                .collect();
+            if pending.saturating_add(tags.len()) > MAX_PENDING_TARGETS
+                && !jobs.has_active_request(scope, request.kind, &tags)
+            {
+                return Err(crate::client_core::ClientCoreError {
+                    code: "probe_queue_full".into(),
+                    message: format!(
+                        "测速队列已满，最多保留 {MAX_PENDING_TARGETS} 个目标；请等待或取消排队任务"
+                    ),
+                });
+            }
         }
         let outcome = jobs.start_probe(scope, request, now)?;
         if outcome.created {

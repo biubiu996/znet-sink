@@ -129,6 +129,30 @@ fn queue_admission_is_bounded_deduplicated_and_refilled_after_cancel() {
     assert_eq!(runtime.snapshot().queued, 1);
 }
 
+#[test]
+fn near_capacity_uses_distinct_trimmed_tags_but_never_matches_terminal_jobs() {
+    let runtime = ProbeRuntime::default();
+    let earlier = start(&runtime, &["late", "second"]);
+    runtime.cancel_execution(earlier);
+    runtime.jobs.lock().unwrap().cancel_probe(earlier, 2);
+
+    let bulk: Vec<_> = (1..MAX_PENDING_TARGETS)
+        .map(|n| format!("node-{n}"))
+        .collect();
+    runtime.start(&scope(), request(bulk), 3).unwrap();
+    let terminal = runtime
+        .start(&scope(), request(vec!["late".into(), "second".into()]), 4)
+        .unwrap_err();
+    assert_eq!(terminal.code, "probe_queue_full");
+
+    let tags = vec![" late ".into(), "\u{2003}".into(), "late".into()];
+    let new = runtime.start(&scope(), request(tags.clone()), 5).unwrap();
+    assert!(new.created);
+    assert_eq!(new.job.target_tags, ["late"]);
+    assert!(!runtime.start(&scope(), request(tags), 6).unwrap().created);
+    assert_eq!(runtime.snapshot().queued, MAX_PENDING_TARGETS);
+}
+
 #[tokio::test]
 async fn config_invalidation_stops_queue_but_preserves_inflight_operation_until_retired() {
     let runtime = ProbeRuntime::default();
@@ -263,6 +287,10 @@ async fn host_cancel_advances_snapshot_and_core_loss_preserves_terminal_state() 
         .start_client_probe(request(vec!["b".into()]))
         .unwrap()
         .job;
+    let active = state.client_core_snapshot().active_probe_jobs;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, second.id);
+    assert_eq!(state.list_client_probe_jobs(None).len(), 2);
     state.client_core_instance_started();
     assert_eq!(
         state.get_client_probe_job(second.id).unwrap().state,

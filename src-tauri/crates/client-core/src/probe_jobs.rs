@@ -48,6 +48,43 @@ impl ProbeJobs {
             .collect()
     }
 
+    pub fn list_active_probe_jobs(&self) -> Vec<ProbeJobSnapshot> {
+        self.probe_jobs
+            .values()
+            .filter(|job| !job.state.is_terminal())
+            .cloned()
+            .collect()
+    }
+
+    /// Check idempotency for queue admission without taking a history snapshot.
+    /// `target_tags` must be trimmed and deduplicated in request order.
+    pub fn has_active_request(
+        &self,
+        scope: &ClientScope,
+        kind: ProbeJobKind,
+        target_tags: &[&str],
+    ) -> bool {
+        self.find_active_request(scope, kind, target_tags).is_some()
+    }
+
+    fn find_active_request(
+        &self,
+        scope: &ClientScope,
+        kind: ProbeJobKind,
+        target_tags: &[impl AsRef<str>],
+    ) -> Option<&ProbeJobSnapshot> {
+        self.probe_jobs.values().find(|job| {
+            !job.state.is_terminal()
+                && &job.scope == scope
+                && job.kind == kind
+                && job
+                    .target_tags
+                    .iter()
+                    .map(String::as_str)
+                    .eq(target_tags.iter().map(AsRef::as_ref))
+        })
+    }
+
     pub fn start_probe(
         &mut self,
         scope: &ClientScope,
@@ -69,12 +106,7 @@ impl ProbeJobs {
             });
         }
 
-        if let Some(job) = self.probe_jobs.values().find(|job| {
-            !job.state.is_terminal()
-                && &job.scope == scope
-                && job.kind == request.kind
-                && job.target_tags == target_tags
-        }) {
+        if let Some(job) = self.find_active_request(scope, request.kind, &target_tags) {
             return Ok(StartProbeOutcome {
                 job: job.clone(),
                 created: false,
@@ -259,11 +291,33 @@ impl ProbeJobs {
     }
 }
 
-fn normalize_target_tags(target_tags: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
+fn normalize_target_tags(mut target_tags: Vec<String>) -> Vec<String> {
+    if target_tags.iter().all(|tag| tag.trim().is_empty()) {
+        return Vec::new();
+    }
+    // Decide which tags survive using borrowed keys. The decisions outlive
+    // the borrows so the original job input can then be compacted in place.
+    let mut keep = {
+        let mut seen = HashSet::new();
+        target_tags
+            .iter()
+            .map(|tag| tag.trim())
+            .map(|tag| !tag.is_empty() && seen.insert(tag))
+            .collect::<Vec<_>>()
+            .into_iter()
+    };
+    target_tags.retain_mut(|tag| {
+        let keep_tag = keep.next().expect("one decision per input tag");
+        if keep_tag {
+            let trimmed = tag.trim();
+            if trimmed.len() != tag.len() {
+                *tag = trimmed.to_owned();
+            }
+        }
+        keep_tag
+    });
+    if target_tags.len() < target_tags.capacity() / 2 {
+        target_tags.shrink_to_fit();
+    }
     target_tags
-        .into_iter()
-        .map(|tag| tag.trim().to_owned())
-        .filter(|tag| !tag.is_empty() && seen.insert(tag.clone()))
-        .collect()
 }

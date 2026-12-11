@@ -87,6 +87,27 @@ fn repeated_active_request_is_deduplicated() {
 }
 
 #[test]
+fn probe_targets_keep_first_trimmed_order_and_exact_tag_identity() {
+    let mut core = core();
+    let first = core
+        .start_probe(
+            request(&[" beta ", "\u{2003}", "节点\t", "Beta", "beta", "节点"]),
+            100,
+        )
+        .unwrap();
+    assert_eq!(first.job.target_tags, ["beta", "节点", "Beta"]);
+    let repeated = core
+        .start_probe(request(&["beta", "节点", "Beta"]), 101)
+        .unwrap();
+    assert!(!repeated.created);
+    assert_eq!(repeated.job.id, first.job.id);
+    let empty = core
+        .start_probe(request(&["", "\t", "\u{2003}"]), 102)
+        .unwrap_err();
+    assert_eq!(empty.code, "probe_targets_required");
+}
+
+#[test]
 fn duplicate_and_stale_results_are_ignored() {
     let mut core = core();
     let started = core.start_probe(request(&["a"]), 100).unwrap().job;

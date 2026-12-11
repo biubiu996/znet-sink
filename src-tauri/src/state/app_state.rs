@@ -237,10 +237,7 @@ impl AppState {
                 .jobs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .list_probe_jobs(None)
-                .into_iter()
-                .filter(|j| !j.state.is_terminal())
-                .collect();
+                .list_active_probe_jobs();
         }
         snapshot
     }
