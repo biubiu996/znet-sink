@@ -51,7 +51,7 @@ impl ProbeRuntime {
             .jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .list_probe_jobs(None);
+            .newest_job_checkpoints(crate::services::job_checkpoint::MAX_JOBS);
         let mut revision = self
             .storage_revision
             .lock()

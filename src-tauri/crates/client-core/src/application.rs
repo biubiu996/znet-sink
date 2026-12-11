@@ -2,9 +2,21 @@ use super::domain::{
     ClientCoreSnapshot, ClientScope, ConfigRevision, CoreInstanceId, ProbeObservation, ProfileId,
     SnapshotRevision, SourceStatus,
 };
+use std::{collections::HashMap, sync::Arc};
 
 const MAX_RETAINED_OBSERVATIONS: usize = 10_000;
 const MAX_OBSERVATIONS_PER_TARGET: usize = 20;
+
+// Retention groups intentionally span core restarts and observation sources.
+type RetentionKey = (Option<ProfileId>, ConfigRevision, String);
+
+fn retention_key(o: &ProbeObservation) -> RetentionKey {
+    (
+        o.scope.profile_id.clone(),
+        o.scope.config_revision,
+        o.target_tag.clone(),
+    )
+}
 
 /// Revisioned state container for authoritative client workflows.
 ///
@@ -13,7 +25,8 @@ const MAX_OBSERVATIONS_PER_TARGET: usize = 20;
 #[derive(Debug)]
 pub struct ClientCore {
     snapshot: ClientCoreSnapshot,
-    observations: Vec<ProbeObservation>,
+    observations: Arc<Vec<ProbeObservation>>,
+    retained_counts: HashMap<RetentionKey, usize>,
 }
 
 impl ClientCore {
@@ -35,12 +48,19 @@ impl ClientCore {
                 source_status: SourceStatus::Initializing,
                 active_probe_jobs: Vec::new(),
             },
-            observations: Vec::new(),
+            observations: Arc::default(),
+            retained_counts: HashMap::new(),
         }
     }
 
     pub fn snapshot(&self) -> ClientCoreSnapshot {
         self.snapshot.clone()
+    }
+
+    /// Pin this exact history for persistence without moving encoding or IO
+    /// under the state lock. Only overlapping writers require a private copy.
+    pub fn observation_checkpoint(&self) -> Arc<Vec<ProbeObservation>> {
+        Arc::clone(&self.observations)
     }
 
     pub fn observations(&self, scope: Option<&ClientScope>) -> Vec<ProbeObservation> {
@@ -63,11 +83,24 @@ impl ClientCore {
     }
 
     pub fn restore_observations(&mut self, observations: Vec<ProbeObservation>) {
-        self.observations = observations
+        let mut retained: Vec<_> = observations
             .into_iter()
             .filter(|observation| observation.source == observation.job_kind.observation_source())
             .collect();
-        self.prune_observations();
+        retained.sort_by_key(|o| o.observed_at_unix_ms);
+        retained.drain(..retained.len().saturating_sub(MAX_RETAINED_OBSERVATIONS));
+        self.retained_counts.clear();
+        retained.reverse();
+        retained.retain(|o| {
+            let count = self.retained_counts.entry(retention_key(o)).or_default();
+            if *count == MAX_OBSERVATIONS_PER_TARGET {
+                return false;
+            }
+            *count += 1;
+            true
+        });
+        retained.reverse();
+        self.observations = Arc::new(retained);
     }
 
     /// Records at most one result for each requested target. Results from an
@@ -78,18 +111,26 @@ impl ClientCore {
         {
             return false;
         }
-        if self.observations.iter().any(|existing| {
-            existing.scope == observation.scope
-                && existing.target_tag == observation.target_tag
-                && existing.source == observation.source
-                && existing.observed_at_unix_ms == observation.observed_at_unix_ms
-                && existing.latency_ms == observation.latency_ms
-                && existing.reachable == observation.reachable
-        }) {
+        // Equal timestamps retain arrival order. The duplicate predicate only
+        // needs the equal-time run, including entries restored from disk.
+        let end = self
+            .observations
+            .partition_point(|o| o.observed_at_unix_ms <= observation.observed_at_unix_ms);
+        if self.observations[..end]
+            .iter()
+            .rev()
+            .take_while(|o| o.observed_at_unix_ms == observation.observed_at_unix_ms)
+            .any(|existing| {
+                existing.scope == observation.scope
+                    && existing.target_tag == observation.target_tag
+                    && existing.source == observation.source
+                    && existing.latency_ms == observation.latency_ms
+                    && existing.reachable == observation.reachable
+            })
+        {
             return false;
         }
-        self.observations.push(observation);
-        self.prune_observations();
+        self.insert_retained(end, observation);
         self.advance_snapshot();
         true
     }
@@ -137,28 +178,44 @@ impl ClientCore {
         }
     }
 
-    fn prune_observations(&mut self) {
-        self.observations
-            .sort_by_key(|observation| observation.observed_at_unix_ms);
-        if self.observations.len() > MAX_RETAINED_OBSERVATIONS {
-            self.observations
-                .drain(..self.observations.len() - MAX_RETAINED_OBSERVATIONS);
+    fn insert_retained(&mut self, mut index: usize, observation: ProbeObservation) {
+        // Global eviction comes first even when target eviction subsequently
+        // leaves the history below its global cap.
+        if self.observations.len() == MAX_RETAINED_OBSERVATIONS && index == 0 {
+            return;
         }
-
-        // Enforce the per-target bound from newest to oldest.
-        let mut counts = std::collections::HashMap::new();
-        self.observations.reverse();
-        self.observations.retain(|observation| {
-            let key = (
-                observation.scope.profile_id.clone(),
-                observation.scope.config_revision,
-                observation.target_tag.clone(),
-            );
-            let count = counts.entry(key).or_insert(0usize);
+        let retained = Arc::make_mut(&mut self.observations);
+        if retained.len() == MAX_RETAINED_OBSERVATIONS {
+            let key = retention_key(&retained.remove(0));
+            let count = self.retained_counts.get_mut(&key).expect("retained target");
+            *count -= 1;
+            if *count == 0 {
+                self.retained_counts.remove(&key);
+            }
+            index -= 1;
+        }
+        let count = self
+            .retained_counts
+            .entry(retention_key(&observation))
+            .or_default();
+        if *count == MAX_OBSERVATIONS_PER_TARGET {
+            let oldest = retained
+                .iter()
+                .position(|o| {
+                    o.target_tag == observation.target_tag
+                        && o.scope.config_revision == observation.scope.config_revision
+                        && o.scope.profile_id == observation.scope.profile_id
+                })
+                .expect("retained target");
+            if index <= oldest {
+                return;
+            }
+            retained.remove(oldest);
+            index -= 1;
+        } else {
             *count += 1;
-            *count <= MAX_OBSERVATIONS_PER_TARGET
-        });
-        self.observations.reverse();
+        }
+        retained.insert(index, observation);
     }
 
     pub fn advance_snapshot(&mut self) {
@@ -169,3 +226,7 @@ impl ClientCore {
         self.snapshot.scope_generation.0 = self.snapshot.scope_generation.0.saturating_add(1);
     }
 }
+
+#[cfg(test)]
+#[path = "observation_checkpoint_tests.rs"]
+mod checkpoint_tests;

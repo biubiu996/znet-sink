@@ -226,6 +226,81 @@ fn host() -> (tempfile::TempDir, AppState) {
     state.sync_memory_from_db().unwrap();
     (dir, state)
 }
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn offline_direct_history() {
+    // data_dir is process-wide. Do not race other lib tests or write to a
+    // developer's profile. Only this test is run in the isolated child.
+    const CHILD: &str = "ZNET_TEST_PROBE_DIRECT_CHECKPOINT";
+    if std::env::var_os(CHILD).is_none() {
+        let store = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--test-threads=1",
+            ])
+            .env(CHILD, store.path())
+            .env("ZNET_SINK_DATA_DIR", store.path())
+            .status()
+            .unwrap();
+        assert!(status.success() && store.path().join("probe-history.json").is_file());
+        return;
+    }
+    let dir = crate::services::data_dir().unwrap();
+    assert_eq!(
+        dir,
+        std::path::PathBuf::from(std::env::var_os(CHILD).unwrap())
+    );
+    let (_app, state) = host();
+    let scope = state.client_core_snapshot().scope;
+    let (_, revision) = crate::services::probe_job_store::load(state.capabilities()).unwrap();
+    let row = |tag: &str, at| crate::client_core::ProbeObservation {
+        scope: scope.clone(),
+        job_kind: ProbeJobKind::ScheduledPolicyObservation,
+        target_tag: tag.into(),
+        reachable: true,
+        latency_ms: Some(2),
+        message: Some("\"line\n".into()),
+        source: crate::client_core::ProbeObservationSource::ScheduledPolicy,
+        observed_at_unix_ms: at,
+        policy_tag: Some("policy".into()),
+        selected_tag: None,
+    };
+    let mut expected = Vec::new();
+    let path = dir.join("probe-history.json");
+    for (tag, at) in [("é", 9), ("late", 8), ("equal", 9)] {
+        let observation = row(tag, at);
+        assert!(state.record_client_probe_observation(observation.clone()));
+        expected.push(observation.clone());
+        expected.sort_by_key(|o| o.observed_at_unix_ms);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&expected).unwrap()
+        );
+        // Removing the file makes an unwanted write observable even if it
+        // would have produced the exact same bytes on disk.
+        std::fs::remove_file(&path).unwrap();
+        let mut duplicate = observation.clone();
+        duplicate.message = None;
+        assert!(!state.record_client_probe_observation(duplicate));
+        let mut stale = observation;
+        stale.scope.config_revision.0 ^= 1;
+        assert!(!state.record_client_probe_observation(stale));
+        assert!(!path.exists());
+    }
+    let last = row("final", 10);
+    assert!(state.record_client_probe_observation(last.clone()));
+    expected.push(last);
+    assert_eq!(crate::services::probe_history::load().unwrap(), expected);
+    assert_eq!(
+        crate::services::probe_job_store::load(state.capabilities())
+            .unwrap()
+            .1,
+        revision
+    );
+}
 #[tokio::test]
 async fn host_lifecycle_invalidates_owned_jobs_and_does_not_reuse_old_scope() {
     let (_dir, state) = host();
@@ -256,6 +331,87 @@ async fn host_lifecycle_invalidates_owned_jobs_and_does_not_reuse_old_scope() {
         .is_none());
     drop(lease);
     assert_eq!(state.probe_runtime().snapshot().jobs, 0);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn offline_probe_checkpoint_raw_bytes() {
+    use crate::client_core::{ProbeObservationSource, ProbeTargetResult};
+    use crate::services::{
+        job_checkpoint::fixture::{envelope, expected, isolated, raw},
+        probe_job_store,
+    };
+    use serde_json::json;
+
+    isolated(|dir| {
+        let (_app_dir, state) = host();
+        let scope = state.client_core_snapshot().scope;
+        let owner = "builtin.probe-jobs";
+        let (_, _, mut clock) = raw(dir, owner);
+        let mut rows = Vec::new();
+        let schemes = [
+            "http",
+            "https",
+            "hysteria2",
+            "ss",
+            "trojan",
+            "vless",
+            "vmess",
+        ];
+        for id in 1u64..=68 {
+            let scheme = schemes[(id as usize - 1) % schemes.len()];
+            let tag = format!("节点 {id} \"{scheme}://private.invalid/data\" keep");
+            let clean_tag = format!("节点 {id} \"[redacted-url]\" keep");
+            let mut message = format!("err\n{scheme}://private.invalid/data] custom://keep");
+            let mut clean_message = String::from("err\n[redacted-url]] custom://keep");
+            let make_row = |msg: &str| {
+                json!({
+                "id":id,"scope":{"profileId":"test","configRevision":scope.config_revision.0.to_string(),"coreInstanceId":scope.core_instance_id.0},
+                "kind":"outbound","state":"failed","targetTags":[clean_tag],
+                "results":[{"targetTag":clean_tag,"reachable":false,"latencyMs":null,"message":msg,"source":"manual_outbound","observedAtUnixMs":id}],
+                "completed":1,"succeeded":0,"failed":1,"startedAtUnixMs":1,"updatedAtUnixMs":id,"deadlineAtUnixMs":30001})
+            };
+            if id == 66 || id == 67 {
+                // Size the single-row v1 envelope, including escaped strings, independently of the writer.
+                let limit = if id == 66 { 61_440 } else { 61_441 };
+                let pad = "x".repeat(limit - envelope(&[make_row(&clean_message)]).len());
+                message.push_str(&pad);
+                clean_message.push_str(&pad);
+            }
+            rows.push(make_row(&clean_message));
+            let job = state
+                .probe_runtime()
+                .start(&scope, request(vec![tag.clone()]), 1)
+                .unwrap()
+                .job;
+            assert_eq!(job.id.0, id);
+            let result = ProbeTargetResult {
+                target_tag: tag,
+                reachable: false,
+                latency_ms: None,
+                message: Some(message),
+                source: ProbeObservationSource::ManualOutbound,
+                observed_at_unix_ms: id,
+            };
+            assert!(state
+                .record_client_probe_result(job.id, &scope, result)
+                .is_some());
+            let (blob, rev, next) = raw(dir, owner);
+            assert!(blob == expected(&rows), "checkpoint differs at job {id}");
+            assert_eq!((rev, next), (clock + 1, clock + 1));
+            clock = next;
+            if id == 66 {
+                assert_eq!(blob.len(), 61_440);
+            }
+            if id == 67 {
+                assert_eq!(blob.as_slice(), br#"{"schema_version":1,"jobs":[]}"#);
+            }
+        }
+        let before = raw(dir, owner);
+        let mut stale = None;
+        assert!(probe_job_store::save(state.capabilities(), &[], &mut stale).is_err());
+        assert!(stale.is_none() && raw(dir, owner) == before);
+    });
 }
 #[tokio::test]
 async fn host_cancel_advances_snapshot_and_core_loss_preserves_terminal_state() {

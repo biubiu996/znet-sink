@@ -113,12 +113,20 @@ impl ToolRuntime {
         &self,
         manager: &crate::client_core::capability::Manager,
     ) -> AppResult<()> {
-        let snapshots = self.list(None);
+        let snapshots = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .rev()
+            .take(super::job_checkpoint::MAX_JOBS)
+            .cloned()
+            .collect();
         let mut revision = self
             .storage_revision
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        crate::services::tool_job_store::save(manager, &snapshots, &mut revision)
+        crate::services::tool_job_store::save(manager, snapshots, &mut revision)
     }
 
     pub(crate) fn discard(&self, id: ToolJobId) {

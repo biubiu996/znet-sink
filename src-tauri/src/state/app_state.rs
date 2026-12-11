@@ -571,7 +571,7 @@ impl AppState {
             if updated.is_some() {
                 core.advance_snapshot();
             }
-            let observations = updated.is_some().then(|| core.observations(None));
+            let observations = updated.is_some().then(|| core.observation_checkpoint());
             (updated, observations)
         };
         if let Some(observations) = observations {
@@ -590,7 +590,7 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let recorded = core.record_observation(observation);
-            let observations = recorded.then(|| core.observations(None));
+            let observations = recorded.then(|| core.observation_checkpoint());
             (recorded, observations)
         };
         if let Some(observations) = observations {
@@ -688,7 +688,7 @@ impl AppState {
             let observations = updated
                 .as_ref()
                 .is_some_and(|job| job.state == crate::client_core::ProbeJobState::TimedOut)
-                .then(|| core.observations(None));
+                .then(|| core.observation_checkpoint());
             (updated, observations)
         };
         if let Some(observations) = observations {

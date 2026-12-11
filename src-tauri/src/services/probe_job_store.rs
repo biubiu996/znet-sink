@@ -1,6 +1,7 @@
 //! Durable, redacted history for client-owned probe jobs.
 
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
@@ -13,14 +14,13 @@ use znet_client_core::{
 };
 
 use super::app_database::storage::{self, Change};
+use super::job_checkpoint;
 use crate::{
     errors::{AppError, AppResult},
     kernel::redaction,
 };
 
 const KEY: &str = "history";
-const MAX_PERSISTED_JOBS: usize = 64;
-const MAX_VALUE_BYTES: usize = 60 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +70,7 @@ pub(crate) fn load(manager: &Manager) -> AppResult<(Vec<ProbeJobSnapshot>, Optio
         return Ok((Vec::new(), None));
     };
     let stored: StoredJobs = serde_json::from_slice(&entry.value).map_err(|_| failure())?;
-    if stored.schema_version != 1 || stored.jobs.len() > MAX_PERSISTED_JOBS {
+    if stored.schema_version != 1 || stored.jobs.len() > job_checkpoint::MAX_JOBS {
         return Err(failure());
     }
     Ok((stored.jobs, Some(entry.revision)))
@@ -78,31 +78,11 @@ pub(crate) fn load(manager: &Manager) -> AppResult<(Vec<ProbeJobSnapshot>, Optio
 
 pub(crate) fn save(
     manager: &Manager,
-    snapshots: &[ProbeJobSnapshot],
+    newest_first: &[Arc<ProbeJobSnapshot>],
     revision: &mut Option<i64>,
 ) -> AppResult<()> {
-    let mut jobs = snapshots
-        .iter()
-        .rev()
-        .take(MAX_PERSISTED_JOBS)
-        .cloned()
-        .map(sanitized)
-        .collect::<Vec<_>>();
-    jobs.reverse();
-    let value = loop {
-        let value = serde_json::to_vec(&StoredJobs {
-            schema_version: 1,
-            jobs: jobs.clone(),
-        })
+    let value = job_checkpoint::encode(newest_first.iter().map(|job| sanitized(job)))
         .map_err(|_| failure())?;
-        if value.len() <= MAX_VALUE_BYTES {
-            break value;
-        }
-        if jobs.is_empty() {
-            return Err(failure());
-        }
-        jobs.remove(0);
-    };
     let lease = lease(manager)?;
     let revisions = storage::change(
         &super::data_dir()?,
@@ -119,7 +99,21 @@ pub(crate) fn save(
     Ok(())
 }
 
-fn sanitized(mut job: ProbeJobSnapshot) -> ProbeJobSnapshot {
+fn sanitized(job: &ProbeJobSnapshot) -> Cow<'_, ProbeJobSnapshot> {
+    if !job
+        .target_tags
+        .iter()
+        .any(|tag| redaction::needs_text_redaction(tag))
+        && !job.results.iter().any(|r| {
+            redaction::needs_text_redaction(&r.target_tag)
+                || r.message
+                    .as_deref()
+                    .is_some_and(redaction::needs_text_redaction)
+        })
+    {
+        return Cow::Borrowed(job);
+    }
+    let mut job = job.clone();
     for tag in &mut job.target_tags {
         *tag = redaction::text(tag);
     }
@@ -127,5 +121,9 @@ fn sanitized(mut job: ProbeJobSnapshot) -> ProbeJobSnapshot {
         result.target_tag = redaction::text(&result.target_tag);
         result.message = result.message.as_deref().map(redaction::text);
     }
-    job
+    Cow::Owned(job)
 }
+
+#[cfg(test)]
+#[path = "probe_job_store_tests.rs"]
+mod tests;

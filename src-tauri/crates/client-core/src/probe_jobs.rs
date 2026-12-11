@@ -3,6 +3,7 @@ use crate::{
     ProbeObservation, ProbeTargetResult, ProfileId, StartProbeOutcome, StartProbeRequest,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 30_000;
 const MIN_PROBE_TIMEOUT_MS: u64 = 1_000;
 const MAX_PROBE_TIMEOUT_MS: u64 = 600_000;
@@ -10,7 +11,7 @@ const MAX_RETAINED_PROBE_JOBS: usize = 256;
 /// Tool-owned job state machine. The host supplies scope facts and consumes observations.
 #[derive(Debug, Default)]
 pub struct ProbeJobs {
-    probe_jobs: BTreeMap<ProbeJobId, ProbeJobSnapshot>,
+    probe_jobs: BTreeMap<ProbeJobId, Arc<ProbeJobSnapshot>>,
     next_probe_job_id: u64,
     observations: Vec<ProbeObservation>,
 }
@@ -28,7 +29,7 @@ impl ProbeJobs {
                 job.state = ProbeJobState::InvalidatedByCoreRestart;
                 job.updated_at_unix_ms = now_unix_ms;
             }
-            self.probe_jobs.insert(job.id, job);
+            self.probe_jobs.insert(job.id, Arc::new(job));
         }
         self.prune_probe_jobs();
     }
@@ -37,14 +38,14 @@ impl ProbeJobs {
         std::mem::take(&mut self.observations)
     }
     pub fn get_probe_job(&self, id: ProbeJobId) -> Option<ProbeJobSnapshot> {
-        self.probe_jobs.get(&id).cloned()
+        self.probe_jobs.get(&id).map(|job| job.as_ref().clone())
     }
 
     pub fn list_probe_jobs(&self, profile_id: Option<&ProfileId>) -> Vec<ProbeJobSnapshot> {
         self.probe_jobs
             .values()
             .filter(|job| profile_id.is_none() || job.scope.profile_id.as_ref() == profile_id)
-            .cloned()
+            .map(|job| job.as_ref().clone())
             .collect()
     }
 
@@ -52,6 +53,16 @@ impl ProbeJobs {
         self.probe_jobs
             .values()
             .filter(|job| !job.state.is_terminal())
+            .map(|job| job.as_ref().clone())
+            .collect()
+    }
+
+    /// Pin eligible jobs newest first; no tags or results are copied under the lock.
+    pub fn newest_job_checkpoints(&self, limit: usize) -> Vec<Arc<ProbeJobSnapshot>> {
+        self.probe_jobs
+            .values()
+            .rev()
+            .take(limit)
             .cloned()
             .collect()
     }
@@ -73,7 +84,7 @@ impl ProbeJobs {
         kind: ProbeJobKind,
         target_tags: &[impl AsRef<str>],
     ) -> Option<&ProbeJobSnapshot> {
-        self.probe_jobs.values().find(|job| {
+        self.probe_jobs.values().map(Arc::as_ref).find(|job| {
             !job.state.is_terminal()
                 && &job.scope == scope
                 && job.kind == kind
@@ -133,7 +144,7 @@ impl ProbeJobs {
             updated_at_unix_ms: now_unix_ms,
             deadline_at_unix_ms: now_unix_ms.saturating_add(timeout_ms),
         };
-        self.probe_jobs.insert(id, job.clone());
+        self.probe_jobs.insert(id, Arc::new(job.clone()));
         self.prune_probe_jobs();
 
         Ok(StartProbeOutcome { job, created: true })
@@ -162,6 +173,7 @@ impl ProbeJobs {
                 return None;
             }
 
+            let job = Arc::make_mut(job);
             job.updated_at_unix_ms = result.observed_at_unix_ms;
             if result.reachable {
                 job.succeeded = job.succeeded.saturating_add(1);
@@ -253,8 +265,9 @@ impl ProbeJobs {
         let updated = {
             let job = self.probe_jobs.get_mut(&id)?;
             if job.state.is_terminal() {
-                return Some(job.clone());
+                return Some(job.as_ref().clone());
             }
+            let job = Arc::make_mut(job);
             job.state = state;
             job.updated_at_unix_ms = now_unix_ms;
             job.clone()
@@ -267,6 +280,7 @@ impl ProbeJobs {
         let mut changed = false;
         for job in self.probe_jobs.values_mut() {
             if !job.state.is_terminal() {
+                let job = Arc::make_mut(job);
                 job.state = state;
                 job.updated_at_unix_ms = now_unix_ms;
                 changed = true;

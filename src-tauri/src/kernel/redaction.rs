@@ -24,16 +24,21 @@ pub(crate) fn sensitive(value: &Value) -> Value {
     }
 }
 
+const SCHEMES: &[&str] = &[
+    "https://",
+    "http://",
+    "hysteria2://",
+    "ss://",
+    "trojan://",
+    "vless://",
+    "vmess://",
+];
+
+pub(crate) fn needs_text_redaction(value: &str) -> bool {
+    value.contains("://") && SCHEMES.iter().any(|scheme| value.contains(scheme))
+}
+
 pub(crate) fn text(value: &str) -> String {
-    const SCHEMES: &[&str] = &[
-        "https://",
-        "http://",
-        "hysteria2://",
-        "ss://",
-        "trojan://",
-        "vless://",
-        "vmess://",
-    ];
     let mut output = String::with_capacity(value.len());
     let mut remaining = value;
     while let Some(index) = SCHEMES

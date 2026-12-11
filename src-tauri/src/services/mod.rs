@@ -28,6 +28,12 @@ pub mod hosts;
 pub mod interaction_mode;
 pub mod internet_sharing;
 pub mod ipc_observability;
+#[cfg(any(
+    feature = "tool-node-probe",
+    feature = "tool-dns",
+    feature = "tool-route"
+))]
+pub(crate) mod job_checkpoint;
 pub(crate) mod kernel_command;
 pub mod kernel_manager;
 pub mod kernel_settings;
