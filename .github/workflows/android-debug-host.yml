@@ -8,10 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       zero_core_ref:
-        description: 'Zero Core branch, tag, or commit to check out alongside znet-sink'
-        required: false
-        default: 'feat/android-mobile-core'
+        description: Zero Core branch, tag, or commit for the sibling checkout
         type: string
+        default: 'feat/android-mobile-core'
+      apk_formats:
+        description: APK format (all builds the three individual ABIs and the fat APK)
+        type: choice
+        default: all
+        options: [all, arm64-v8a, armeabi-v7a, x86_64, universal]
 
 permissions:
   contents: read
@@ -21,31 +25,65 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  debug-arm64-host:
-    # Explicit manual validation; routine CI does not build mobile artifacts.
+  plan-android-apks:
+    # Routine push/PR CI still does not build or aggregate Android APKs.
     if: github.event_name == 'workflow_dispatch'
-    name: Android arm64 installable Debug host (minimum API 24)
+    name: Plan Android debug APK formats
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: znet-sink
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '2'
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/android-debug-host
-      ZNET_PRODUCT_FEATURES: tool-dns,tool-route,tool-node-probe
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      core_commit: ${{ steps.core.outputs.commit }}
     steps:
-      - name: Check out znet-sink
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          path: znet-sink
-      - name: Check out sibling Zero Core
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Resolve requested formats from the Android registry
+        id: plan
+        env:
+          APK_FORMATS: ${{ inputs.apk_formats || 'all' }}
+        run: |
+          matrix=$(node scripts/android-build-target.mjs --matrix "$APK_FORMATS" debug)
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+      - name: Resolve one immutable Zero Core checkout for all formats
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/core
           ref: ${{ inputs.zero_core_ref || 'feat/android-mobile-core' }}
           path: core
+          persist-credentials: false
+      - id: core
+        run: printf 'commit=%s\n' "$(git -C core rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-android-apk:
+    needs: plan-android-apks
+    if: github.event_name == 'workflow_dispatch'
+    name: Android debug APK (${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-android-apks.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: znet-sink
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/android-debug-host
+      ZNET_ANDROID_DEBUG_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: znet-sink
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/core
+          ref: ${{ needs.plan-android-apks.outputs.core_commit }}
+          path: core
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: '10'
@@ -56,7 +94,8 @@ jobs:
           cache-dependency-path: znet-sink/pnpm-lock.yaml
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          components: rustfmt
+          targets: ${{ matrix.rust_targets }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -68,37 +107,59 @@ jobs:
       - name: Install pinned Android tools
         run: |
           set -euo pipefail
-          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'ndk;27.3.13750724'
+          ndk_version=$(node scripts/android-build-target.mjs --ndk-version)
+          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' "ndk;$ndk_version"
           sudo apt-get update
-          sudo apt-get install -y libclang-dev
-          echo "$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
-          echo "ANDROID_USER_HOME=$RUNNER_TEMP/znet-debug-android-user" >> "$GITHUB_ENV"
-          echo "GRADLE_USER_HOME=$RUNNER_TEMP/znet-debug-gradle" >> "$GITHUB_ENV"
-          echo "ZNET_DEBUG_STATE_PARENT=$RUNNER_TEMP/znet-debug-private" >> "$GITHUB_ENV"
+          sudo apt-get install -y libclang-dev cmake
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bindgen_version=$(node scripts/android-build-target.mjs --bindgen-version "$ZNET_ANDROID_DEBUG_TARGET" debug)
+          if [[ -n "$bindgen_version" ]]; then
+            cargo install --locked --version "$bindgen_version" bindgen-cli
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
+          echo "ZNET_DEBUG_STATE_PARENT=$RUNNER_TEMP/android-apk-private" >> "$GITHUB_ENV"
           umask 077
-          mkdir -p "$RUNNER_TEMP/znet-debug-android-user" "$RUNNER_TEMP/znet-debug-gradle" "$RUNNER_TEMP/znet-debug-private"
-          test ! -e "$RUNNER_TEMP/znet-debug-android-user/debug.keystore"
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-disabled: true
+          mkdir "$RUNNER_TEMP/android-apk-private"
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
-      - name: Fetch locked Rust dependencies
-        run: |
-          cargo fetch --manifest-path src-tauri/Cargo.toml --locked
-          cargo fetch --manifest-path src-tauri/crates/mobile-runtime/Cargo.toml --locked
-      - name: Build and verify the actual Debug application host
-        # The shared build helper runs test-debug-android-apk.py and the actual
-        # signing/package/native/license checks once; this workflow owns setup only.
+      - name: Build and verify APK plus license evidence
         run: bash scripts/build-android-debug.sh
+      - name: Remove private Android and Gradle state before upload
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/android-apk-private"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: success()
         with:
-          name: android-debug-host-evidence
+          name: android-debug-apk-${{ matrix.format }}
           path: znet-sink/android-debug-host-evidence/
-          if-no-files-found: warn
-      - name: Remove ephemeral development signing and Gradle data
-        if: always()
-        run: rm -rf -- "$ANDROID_USER_HOME" "$GRADLE_USER_HOME" "$ZNET_DEBUG_STATE_PARENT"
+          if-no-files-found: error
+          overwrite: true
+
+  aggregate-android-apks:
+    needs: [plan-android-apks, build-android-apk]
+    if: github.event_name == 'workflow_dispatch'
+    name: Aggregate Android debug APK checksums
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: android-debug-apk-*
+          path: apk-artifacts
+          merge-multiple: false
+      - name: Verify every requested APK, receipt and checksum
+        env:
+          APK_FORMATS: ${{ inputs.apk_formats || 'all' }}
+          ZERO_CORE_COMMIT: ${{ needs.plan-android-apks.outputs.core_commit }}
+        run: |
+          python3 scripts/aggregate-android-apks.py --kind debug --selection "$APK_FORMATS" \
+            --source apk-artifacts --output apk-summary --commit "$GITHUB_SHA" --core-commit "$ZERO_CORE_COMMIT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-debug-summary
+          path: apk-summary/
+          if-no-files-found: error
+          overwrite: true

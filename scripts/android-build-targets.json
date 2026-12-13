@@ -1,18 +1,48 @@
 {
-  "aarch64": {
-    "triple": "aarch64-linux-android",
-    "abi": "arm64-v8a",
-    "gradleArch": "arm64",
-    "elfClass": 2,
-    "elfMachine": 183,
-    "elfHeaderBytes": 64
-  },
-  "i686": {
-    "triple": "i686-linux-android",
-    "abi": "x86",
-    "gradleArch": "x86",
-    "elfClass": 1,
-    "elfMachine": 3,
-    "elfHeaderBytes": 52
+  "minApi": 24,
+  "ndkVersion": "27.3.13750724",
+  "bindgenCliVersion": "0.72.1",
+  "universal": ["aarch64", "armv7", "x86_64"],
+  "targets": {
+    "aarch64": {
+      "triple": "aarch64-linux-android",
+      "abi": "arm64-v8a",
+      "gradleArch": "arm64",
+      "ndkTriple": "aarch64-linux-android",
+      "elfClass": 2,
+      "elfMachine": 183,
+      "elfHeaderBytes": 64
+    },
+    "armv7": {
+      "triple": "armv7-linux-androideabi",
+      "abi": "armeabi-v7a",
+      "gradleArch": "arm",
+      "ndkTriple": "armv7a-linux-androideabi",
+      "externalBindgen": true,
+      "elfClass": 1,
+      "elfMachine": 40,
+      "elfHeaderBytes": 52
+    },
+    "x86_64": {
+      "triple": "x86_64-linux-android",
+      "abi": "x86_64",
+      "gradleArch": "x86_64",
+      "ndkTriple": "x86_64-linux-android",
+      "externalBindgen": true,
+      "elfClass": 2,
+      "elfMachine": 62,
+      "elfHeaderBytes": 64
+    },
+    "i686": {
+      "triple": "i686-linux-android",
+      "abi": "x86",
+      "gradleArch": "x86",
+      "ndkTriple": "i686-linux-android",
+      "externalBindgen": true,
+      "debugOnly": true,
+      "elfClass": 1,
+      "elfMachine": 3,
+      "elfHeaderBytes": 52
+    }
   }
 }

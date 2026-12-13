@@ -1,0 +1,18 @@
+# Cargo's native CMake build scripts must use the same ABI and minimum API as
+# the direct NDK compiler wrappers. CMake also reads this during try_compile.
+file(READ "${CMAKE_CURRENT_LIST_DIR}/android-build-targets.json" registry)
+string(JSON min_api GET "${registry}" minApi)
+string(JSON count LENGTH "${registry}" targets)
+math(EXPR last "${count} - 1")
+foreach(index RANGE ${last})
+    string(JSON name MEMBER "${registry}" targets ${index})
+    string(JSON triple GET "${registry}" targets "${name}" triple)
+    if(triple STREQUAL "$ENV{TARGET}")
+        string(JSON abi GET "${registry}" targets "${name}" abi)
+        set(ANDROID_ABI "${abi}")
+        set(ANDROID_PLATFORM "android-${min_api}")
+        include("$ENV{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake")
+        return()
+    endif()
+endforeach()
+message(FATAL_ERROR "Unsupported Rust target for the Android NDK CMake toolchain")

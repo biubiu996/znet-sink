@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {sha256,readTextMaterials,attachMaterials,serializeInventory,safeSource} from './license-common.mjs';
 import {mergeInventories} from './license-native-merge.mjs';
+import {androidBuildFormat} from './android-build-target.mjs';
 import {applyMaterialCache,declaredLicenseUrls} from './license-materials.mjs';
 import {npmOwner} from './license-vite.mjs';
 const dir=mkdtempSync(join(tmpdir(),'znet-license-tests-'));
@@ -67,20 +68,28 @@ try {
   const staging={...android,target:{...android.target,profile:'staging'}};
   assert.throws(()=>mergeInventories(staging,staging,frontend,[],'staging'),/target\/profile/);
   const frontendPath=join(dir,'frontend.json'),apk=join(dir,'fixture.apk');
+  const pack=(value,abis=['arm64-v8a'],omit='')=>execFileSync('python3',['-c',`
+import zipfile,sys
+with zipfile.ZipFile(sys.argv[1],'w') as archive:
+ archive.writestr('assets/license-inventory.native.json',sys.argv[2])
+ for abi in sys.argv[3].split(','):
+  for library in ['libgui_lib.so','libznet_mobile_runtime.so']:
+   path=f'lib/{abi}/{library}'
+   if path!=sys.argv[4]: archive.writestr(path,b'synthetic test payload')
+`,apk,JSON.stringify(value),abis.join(','),omit]);
   writeFileSync(frontendPath,JSON.stringify(inventory));
   const packaged={...android,target:{...android.target,triple:'aarch64-linux-android'},provenance:{kind:'fixture',inputs:[{label:'frontend-inventory',sha256:sha256(JSON.stringify(inventory))}]},gaps:[]};
-  execFileSync('python3',['-c',"import zipfile,sys; a=zipfile.ZipFile(sys.argv[1],'w'); a.writestr('assets/license-inventory.native.json',sys.argv[2]); a.writestr('lib/arm64-v8a/libgui_lib.so',b'synthetic test payload'); a.close()",apk,JSON.stringify(packaged)]);
-  assert.equal(apkLicenseReceipt(apk,frontendPath).receipt.nativePayloads.length,1);
+  pack(packaged);
+  assert.equal(apkLicenseReceipt(apk,frontendPath).receipt.nativePayloads.length,2);
   const x86Packaged={...packaged,target:{...x86.target}};
-  const packX86=(value,path='lib/x86/libgui_lib.so',extra=false)=>execFileSync('python3',['-c',"import zipfile,sys; a=zipfile.ZipFile(sys.argv[1],'w'); a.writestr('assets/license-inventory.native.json',sys.argv[2]); a.writestr(sys.argv[3],b'synthetic test payload'); a.writestr('lib/arm64-v8a/extra.so',b'synthetic') if sys.argv[4]=='true' else None; a.close()",apk,JSON.stringify(value),path,String(extra)]);
-  packX86(x86Packaged);
+  pack(x86Packaged,['x86']);
   assert.equal(apkLicenseReceipt(apk,frontendPath,null,'debug').inventory.target.triple,'i686-linux-android');
   assert.throws(()=>apkLicenseReceipt(apk,frontendPath),/target\/profile/,'x86 Debug is not Release');
-  packX86(x86Packaged,'lib/arm64-v8a/libgui_lib.so');
+  pack(x86Packaged);
   assert.throws(()=>apkLicenseReceipt(apk,frontendPath,null,'debug'),/payload|ABI/);
-  packX86(x86Packaged,'lib/x86/libgui_lib.so',true);
+  pack(x86Packaged,['x86','arm64-v8a']);
   assert.throws(()=>apkLicenseReceipt(apk,frontendPath,null,'debug'),/payload|ABI/);
-  execFileSync('python3',['-c',"import zipfile,sys; a=zipfile.ZipFile(sys.argv[1],'w'); a.writestr('assets/license-inventory.native.json',sys.argv[2]); a.writestr('lib/arm64-v8a/libgui_lib.so',b'synthetic test payload'); a.close()",apk,JSON.stringify(packaged)]);
+  pack(packaged);
   writeFileSync(frontendPath,JSON.stringify({...inventory,provenance:{kind:'stale'}}));
   assert.throws(()=>apkLicenseReceipt(apk,frontendPath),/stale frontend/);
 
@@ -100,7 +109,6 @@ try {
   assert.equal(merged.target.profile,'debug');
   assert.equal(merged.target.triple,'aarch64-linux-android');
   assert.throws(()=>run([...mergeArgs,'--profile','staging']),/target\/profile/);
-  const pack=value=>execFileSync('python3',['-c',"import zipfile,sys; a=zipfile.ZipFile(sys.argv[1],'w'); a.writestr('assets/license-inventory.native.json',sys.argv[2]); a.writestr('lib/arm64-v8a/libgui_lib.so',b'synthetic test payload'); a.close()",apk,JSON.stringify(value)]);
   pack(merged);
   assert.throws(()=>apkLicenseReceipt(apk,frontendPath),/target\/profile/);
   const receipt=apkLicenseReceipt(apk,frontendPath,null,'debug').receipt;
@@ -113,7 +121,7 @@ try {
   assert.throws(()=>run(artifactArgs),/target\/profile/);
   run([...artifactArgs,'--profile','debug']);
   assert.equal(JSON.parse(readFileSync(receiptPath,'utf8')).kind,'actual-debug-android-package-license-receipt');
-  for(const target of [{...merged.target,profile:'release'},{...merged.target,profile:'staging'},{...merged.target,triple:'x86_64-linux-android'},{...merged.target,platform:'ios'}]) {
+  for(const target of [{...merged.target,profile:'release'},{...merged.target,profile:'staging'},{...merged.target,triple:'not-a-target'},{...merged.target,platform:'ios'}]) {
     pack({...merged,target});
     assert.throws(()=>apkLicenseReceipt(apk,frontendPath,null,'debug'),/target\/profile/);
   }
@@ -130,5 +138,46 @@ try {
   pack(releaseMerged);
   run(artifactArgs);
   assert.equal(JSON.parse(readFileSync(receiptPath,'utf8')).kind,'actual-unsigned-android-package-receipt');
+
+  const specs=androidBuildFormat('universal','release').targets;
+  const universalAbis=specs.map(spec=>spec.abi), triples=specs.map(spec=>spec.triple);
+  const cargoDir=join(dir,'cargo');mkdirSync(cargoDir);
+  for(const profile of ['debug','release']) {
+    const cargoInventories=specs.map(spec=>({...android,target:{...android.target,triple:spec.triple,profile},
+      entries:[{...row,id:`fixture:${spec.abi}`,evidence:[{kind:'resolved-target'}]}],texts:material.texts}));
+    for(const [i,spec] of specs.entries()) {
+      const cargo=cargoInventories[i];
+      writeFileSync(join(cargoDir,`${spec.triple}.json`),JSON.stringify(cargo));
+      writeFileSync(cargoPath,JSON.stringify(cargo));
+      writeFileSync(gradlePath,JSON.stringify({...android,target:{...cargo.target,abis:[spec.abi]}}));
+      run([...mergeArgs,'--profile',profile]);
+      const single=JSON.parse(readFileSync(mergedPath,'utf8'));
+      assert.equal(single.target.triple,spec.triple);
+      pack(single,[spec.abi]);
+      run([...artifactArgs,'--profile',profile]);
+    }
+    const gradle={...android,target:{...android.target,triple:'universal',abis:universalAbis,profile}};
+    writeFileSync(gradlePath,JSON.stringify(gradle));
+    const bundleArgs=[...mergeArgs,'--cargo',cargoDir,'--profile',profile];
+    run(bundleArgs);
+    const bundle=JSON.parse(readFileSync(mergedPath,'utf8'));
+    assert.deepEqual(bundle.target.triples,triples);
+    for(const spec of specs)assert(bundle.entries.find(entry=>entry.id===`fixture:${spec.abi}`).evidence.some(item=>item.targetTriple===spec.triple));
+    pack(bundle,universalAbis);
+    run([...artifactArgs,'--profile',profile]);
+    assert.equal(JSON.parse(readFileSync(receiptPath,'utf8')).nativePayloads.length,6);
+    pack(bundle,universalAbis,`lib/${universalAbis[1]}/libznet_mobile_runtime.so`);
+    assert.throws(()=>apkLicenseReceipt(apk,frontendPath,null,profile),/payload|ABI/);
+    pack(bundle,[...universalAbis,'x86']);
+    assert.throws(()=>apkLicenseReceipt(apk,frontendPath,null,profile),/payload|ABI/);
+    pack({...bundle,target:{...bundle.target,triples:triples.slice(0,2)}},universalAbis);
+    assert.throws(()=>apkLicenseReceipt(apk,frontendPath,null,profile),/universal triples mismatch/);
+    pack({...bundle,provenance:{...bundle.provenance,inputs:bundle.provenance.inputs.filter(input=>input.label!==`cargo-inventory:${triples[1]}`)}},universalAbis);
+    assert.throws(()=>apkLicenseReceipt(apk,frontendPath,null,profile),/per-target license provenance/);
+    assert.throws(()=>mergeInventories(gradle,cargoInventories.slice(0,2),cliFrontend,[],profile),/target\/profile/);
+    assert.throws(()=>mergeInventories({...gradle,target:{...gradle.target,abis:['x86',...universalAbis]}},cargoInventories,cliFrontend,[],profile),/selected ABIs/);
+    rmSync(join(cargoDir,`${triples[1]}.json`));
+    assert.throws(()=>run(bundleArgs),/ENOENT/);
+  }
   console.log('License inventory tests: provenance/material/target/artifact assertions passed (including exact UTF-8 BOM bytes and explicit Debug/Release isolation)');
 }finally{rmSync(dir,{recursive:true,force:true});}

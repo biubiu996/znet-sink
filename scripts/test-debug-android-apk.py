@@ -4,6 +4,8 @@ import importlib.util
 import json
 import pathlib
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 import warnings
@@ -15,10 +17,9 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("debug_apk_verifier", pathlib.Path(__file__).with_name("verify-debug-android-apk.py"))
 VERIFIER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VERIFIER)
-UNSIGNED_SPEC = importlib.util.spec_from_file_location("unsigned_apk_verifier", pathlib.Path(__file__).with_name("verify-unsigned-android-apk.py"))
-UNSIGNED = importlib.util.module_from_spec(UNSIGNED_SPEC)
-UNSIGNED_SPEC.loader.exec_module(UNSIGNED)
 SHA = "1" * 40
+MAINSTREAM = [VERIFIER.TARGETS[name]["abi"] for name in VERIFIER.REGISTRY["universal"]]
+FORMATS = [(abi,) for abi in MAINSTREAM] + [tuple(MAINSTREAM)]
 CERT = "ab" * 32
 SIGNATURE = "\n".join(["Verifies", "Verified using v1 scheme (JAR signing): false", "Verified using v2 scheme (APK Signature Scheme v2): true", "Verified using v3 scheme (APK Signature Scheme v3): false", "Number of signers: 1", "Signer #1 certificate SHA-256 digest: " + CERT])
 BADGING = "\n".join(["package: name='org.zerodenet.znetsink.debug' versionCode='1' versionName='0.0.3'", "sdkVersion:'24'", "targetSdkVersion:'36'", "launchable-activity: name='org.zerodenet.znetsink.MainActivity' label='ZNet Sink' icon=''", "native-code: 'arm64-v8a'"])
@@ -61,13 +62,16 @@ def native(abi="arm64-v8a", jni_entries=None):
     header[:6] = b"\x7fELF" + bytes([target["elfClass"], 1])
     struct.pack_into("<HH", header, 16, 3, target["elfMachine"])
     elf64 = target["elfClass"] == 2
+    struct.pack_into("<H", header, 52 if elf64 else 40, len(header))
     symbol_format = "<IBBHQQ" if elf64 else "<IIIBBH"
     section_format = "<IIQQQQIIQQ" if elf64 else "<IIIIIIIIII"
     strings = b"\0" + b"\0".join(name.encode() for name in jni_entries) + b"\0"
     symbols = bytes(struct.calcsize(symbol_format))
     for index, name in enumerate(jni_entries):
         name_offset = strings.index(name.encode())
-        symbol = (name_offset, 0x12, 0, 3, 0x1000 + index * 4, 4) if elf64 else (name_offset, 0x1000 + index * 4, 4, 0x12, 0, 3)
+        # Real ARM Thumb dynamic symbols tag the low bit of the address.
+        address = (0x1000 + index * 4) | int(abi == VERIFIER.TARGETS["armv7"]["abi"])
+        symbol = (name_offset, 0x12, 0, 3, address, 4) if elf64 else (name_offset, address, 4, 0x12, 0, 3)
         symbols += struct.pack(symbol_format, *symbol)
     symbol_offset, string_offset = len(header), len(header) + len(symbols)
     text_offset = string_offset + len(strings)
@@ -111,7 +115,7 @@ def dex(entries=None):
     return bytes(result)
 
 
-class DebugApkTests(unittest.TestCase):
+class ApkFixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -141,12 +145,24 @@ class DebugApkTests(unittest.TestCase):
         config.write_text(json.dumps(self.tool_outputs))
         # The fake executables prove invocation/argument and failure handling only.
         # They deliberately do not sign the synthetic ZIP fixture.
-        script = "#!/usr/bin/env python3\nimport json,pathlib,sys\nroot=pathlib.Path(__file__).parent.parent\nf=json.loads((root/'tool-fixture.json').read_text())\nwith (root/'calls.jsonl').open('a') as out: out.write(json.dumps([pathlib.Path(__file__).name]+sys.argv[1:])+'\\n')\nif pathlib.Path(__file__).name=='apksigner': print(f['signature'])\nelif sys.argv[2]=='badging': print(f['badging'])\nelse:\n print(f['manifest'])\n if f.get('mutate'): \n  with pathlib.Path(sys.argv[3]).open('ab') as apk: apk.write(b'CHANGED')\nsys.exit(f['exit'])\n"
+        script = "#!/usr/bin/env python3\nimport json,pathlib,sys\nroot=pathlib.Path(__file__).parent.parent\nf=json.loads((root/'tool-fixture.json').read_text())\nwith (root/'calls.jsonl').open('a') as out: out.write(json.dumps([pathlib.Path(__file__).name]+[pathlib.Path(arg).name for arg in sys.argv[1:]])+'\\n')\nif pathlib.Path(__file__).name=='apksigner': print(f['signature'])\nelif sys.argv[2]=='badging': print(f['badging'])\nelse:\n print(f['manifest'])\n if f.get('mutate'): \n  with pathlib.Path(sys.argv[3]).open('ab') as apk: apk.write(b'CHANGED')\nsys.exit(f['exit'])\n"
         for name in ["aapt", "apksigner"]:
             path = self.tools / name
             path.write_text(script)
             path.chmod(0o755)
 
+    def select_abis(self, abis):
+        self.entries = {name: payload for name, payload in self.entries.items() if not name.startswith("lib/")}
+        for abi in abis:
+            self.entries[f"lib/{abi}/libgui_lib.so"] = native(abi)
+            self.entries[f"lib/{abi}/libznet_mobile_runtime.so"] = native(abi, VERIFIER.VPN_RUNTIME_JNI_ENTRY_POINTS)
+        # aapt may print ABIs in a different order than the target registry.
+        self.tool_outputs["badging"] = BADGING.replace("'arm64-v8a'", " ".join(repr(abi) for abi in reversed(abis)))
+        self.write_tools()
+        self.write_zip()
+
+
+class DebugApkTests(ApkFixture):
     def verify(self):
         return VERIFIER.verify_debug(self.apk, self.tools, SHA, self.receipt)
 
@@ -158,7 +174,7 @@ class DebugApkTests(unittest.TestCase):
     def test_fake_tools_accept_metadata_only_and_execute_required_real_subprocess_commands(self):
         result = self.verify()
         calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-        self.assertEqual(calls, [["apksigner", "verify", "--verbose", "--print-certs", "--min-sdk-version", "24", str(self.apk)], ["aapt", "dump", "badging", str(self.apk)], ["aapt", "dump", "xmltree", str(self.apk), "AndroidManifest.xml"]])
+        self.assertEqual(calls, [["apksigner", "verify", "--verbose", "--print-certs", "--min-sdk-version", "24", self.apk.name], ["aapt", "dump", "badging", self.apk.name], ["aapt", "dump", "xmltree", self.apk.name, "AndroidManifest.xml"]])
         self.assertEqual(result, json.loads(self.receipt.read_text()))
         self.assertEqual(result["sha256"], VERIFIER.digest(self.apk))
         self.assertEqual(result["bytes"], self.apk.stat().st_size)
@@ -183,13 +199,7 @@ class DebugApkTests(unittest.TestCase):
         self.assertNotEqual(result["androidApplicationId"], result["tauriIdentifier"])
 
     def x86_fixture(self):
-        del self.entries["lib/arm64-v8a/libgui_lib.so"]
-        del self.entries["lib/arm64-v8a/libznet_mobile_runtime.so"]
-        self.entries["lib/x86/libgui_lib.so"] = native("x86")
-        self.entries["lib/x86/libznet_mobile_runtime.so"] = native("x86", VERIFIER.VPN_RUNTIME_JNI_ENTRY_POINTS)
-        self.tool_outputs["badging"] = BADGING.replace("'arm64-v8a'", "'x86'")
-        self.write_tools()
-        self.write_zip()
+        self.select_abis(("x86",))
 
     def test_x86_requires_explicit_expected_abi_and_preserves_debug_identity_checks(self):
         self.x86_fixture()
@@ -236,7 +246,7 @@ class DebugApkTests(unittest.TestCase):
         self.assertFalse(self.receipt.exists())
 
     def test_unadapted_expected_abi_is_rejected(self):
-        for abi in ["x86_64", "armeabi-v7a", "", "../x86"]:
+        for abi in ["universal", "", "../x86", "x86,x86", "arm64-v8a,"]:
             with self.assertRaises(ValueError):
                 VERIFIER.verify_debug(self.apk, self.tools, SHA, self.receipt, abi)
 
@@ -461,35 +471,65 @@ class DebugApkTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 VERIFIER.verify_platform_manifest(value)
 
-    def unsigned_fixture(self):
-        self.tool_outputs["manifest"] = MANIFEST.replace(VERIFIER.APP_ID, VERIFIER.TAURI_IDENTIFIER).replace("android:debuggable(0x0101000f)=(type 0x12)0xffffffff", "android:debuggable(0x0101000f)=(type 0x12)0x0")
-        self.write_tools()
+    def test_each_debug_format_requires_all_abis_and_elf_jni_frontend_evidence(self):
+        for abis in FORMATS:
+            with self.subTest(abis=abis):
+                self.select_abis(abis)
+                result = VERIFIER.verify_debug(self.apk, self.tools, SHA, self.receipt, ",".join(abis))
+                self.assertEqual(result["abis"], list(abis))
+                for abi in abis:
+                    self.assertEqual(result["nativeByAbi"][abi]["vpnRuntimeJniFunctionExports"],
+                                     list(VERIFIER.VPN_RUNTIME_JNI_ENTRY_POINTS))
+                self.receipt.unlink()
+                abi = abis[-1]
+                runtime = f"lib/{abi}/libznet_mobile_runtime.so"
+                for case in ("missing-runtime", "missing-abi", "wrong-elf", "extra-abi", "stray-empty-abi", "bad-header-size"):
+                    with self.subTest(case=case):
+                        self.select_abis(abis)
+                        if case == "missing-runtime":
+                            del self.entries[runtime]
+                        elif case == "missing-abi":
+                            self.entries = {k: v for k, v in self.entries.items() if not k.startswith(f"lib/{abi}/")}
+                        elif case == "wrong-elf":
+                            other = abis[0] if len(abis) > 1 else "x86"
+                            self.entries[runtime] = native(other, VERIFIER.VPN_RUNTIME_JNI_ENTRY_POINTS)
+                        elif case == "extra-abi":
+                            self.entries["lib/x86/extra.so"] = native("x86")
+                        elif case == "stray-empty-abi":
+                            self.entries["lib/x86/"] = b""
+                        else:
+                            binary = bytearray(self.entries[runtime])
+                            struct.pack_into("<H", binary, 52 if binary[4] == 2 else 40, 0)
+                            self.entries[runtime] = binary
+                        self.write_zip()
+                        with self.assertRaises(ValueError):
+                            VERIFIER.verify_debug(self.apk, self.tools, SHA, self.receipt, abis)
+                        self.assertFalse(self.receipt.exists())
 
-    def test_unsigned_release_reuses_defined_dex_jni_and_real_manifest_tool_contract(self):
-        self.unsigned_fixture()
-        result = UNSIGNED.verify_unsigned(self.apk, self.tools)
-        self.assertTrue(result["unsigned"])
-        self.assertEqual(result["platformManifest"]["sameProcess"], VERIFIER.TAURI_IDENTIFIER)
-        self.assertEqual(result["jniFunctionExports"], list(VERIFIER.JNI_ENTRY_POINTS))
-        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
-        self.assertEqual(calls, [["aapt", "dump", "xmltree", str(self.apk), "AndroidManifest.xml"]])
+    def test_each_debug_format_rejects_permission_and_non_debug_or_unsigned_package(self):
+        for abis in FORMATS:
+            self.select_abis(abis)
+            for problem in (
+                {"manifest": MANIFEST.replace("android.permission.CAMERA", "android.permission.READ_CONTACTS")},
+                {"manifest": MANIFEST.replace("0x0101000f)=(type 0x12)0xffffffff", "0x0101000f)=(type 0x12)0x0")},
+                {"signature": "DOES NOT VERIFY"},
+            ):
+                with self.subTest(abis=abis, problem=list(problem)):
+                    original = self.tool_outputs.copy()
+                    self.tool_outputs.update(problem)
+                    self.write_tools()
+                    with self.assertRaises(ValueError):
+                        VERIFIER.verify_debug(self.apk, self.tools, SHA, self.receipt, abis)
+                    self.assertFalse(self.receipt.exists())
+                    self.tool_outputs = original
 
-    def test_unsigned_release_cannot_accept_debug_manifest_or_signed_sidecar_or_v1_signature(self):
-        self.unsigned_fixture()
-        self.tool_outputs["manifest"] = self.tool_outputs["manifest"].replace("android:debuggable(0x0101000f)=(type 0x12)0x0", "android:debuggable(0x0101000f)=(type 0x12)0xffffffff")
-        self.write_tools()
-        with self.assertRaises(ValueError):
-            UNSIGNED.verify_unsigned(self.apk, self.tools)
-        self.unsigned_fixture()
-        sidecar = self.apk.with_suffix(self.apk.suffix + ".idsig")
-        sidecar.write_bytes(b"synthetic sidecar")
-        with self.assertRaises(ValueError):
-            UNSIGNED.verify_unsigned(self.apk, self.tools)
-        sidecar.unlink()
-        self.entries["META-INF/TEST.RSA"] = b"synthetic signature marker"
-        self.write_zip()
-        with self.assertRaises(ValueError):
-            UNSIGNED.verify_unsigned(self.apk, self.tools)
+    def test_debug_cli_accepts_both_abi_flags_for_universal(self):
+        self.select_abis(MAINSTREAM)
+        for flag in ("--expected-abi", "--expected-abis"):
+            result = subprocess.run([sys.executable, VERIFIER.__file__, self.apk, "--build-tools", self.tools,
+                                     "--expected-commit", SHA, "--receipt", self.receipt,
+                                     flag, ",".join(MAINSTREAM)], capture_output=True, check=True)
+            self.assertEqual(json.loads(result.stdout)["abis"], MAINSTREAM)
 
     def test_vpn_service_manifest_and_runtime_library_jni_exports_are_enforced(self):
         invalid_manifests = [

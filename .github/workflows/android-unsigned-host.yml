@@ -8,10 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       zero_core_ref:
-        description: 'Zero Core branch, tag, or commit to check out alongside znet-sink'
-        required: false
-        default: 'feat/android-mobile-core'
+        description: Zero Core branch, tag, or commit for the sibling checkout
         type: string
+        default: 'feat/android-mobile-core'
+      apk_formats:
+        description: APK format (all builds the three individual ABIs and the fat APK)
+        type: choice
+        default: all
+        options: [all, arm64-v8a, armeabi-v7a, x86_64, universal]
 
 permissions:
   contents: read
@@ -21,32 +25,65 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  unsigned-arm64-host:
-    # Explicit manual validation; routine CI does not build mobile artifacts.
+  plan-android-apks:
+    # Routine push/PR CI still does not build or aggregate Android APKs.
     if: github.event_name == 'workflow_dispatch'
-    name: Android arm64 unsigned host (minimum API 24)
+    name: Plan Android unsigned APK formats
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: znet-sink
-    env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '2'
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/android-unsigned-host
-      ZNET_PRODUCT_FEATURES: tool-dns,tool-route,tool-node-probe
-      ZNET_MOBILE_RUNTIME_FEATURES: socks5,http,mixed,vless,hysteria2,shadowsocks,trojan,vmess,mieru,dns,wireguard
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      core_commit: ${{ steps.core.outputs.commit }}
     steps:
-      - name: Check out znet-sink
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          path: znet-sink
-      - name: Check out sibling Zero Core
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Resolve requested formats from the Android registry
+        id: plan
+        env:
+          APK_FORMATS: ${{ inputs.apk_formats || 'all' }}
+        run: |
+          matrix=$(node scripts/android-build-target.mjs --matrix "$APK_FORMATS" release)
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+      - name: Resolve one immutable Zero Core checkout for all formats
         uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/core
           ref: ${{ inputs.zero_core_ref || 'feat/android-mobile-core' }}
           path: core
+          persist-credentials: false
+      - id: core
+        run: printf 'commit=%s\n' "$(git -C core rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-android-apk:
+    needs: plan-android-apks
+    if: github.event_name == 'workflow_dispatch'
+    name: Android unsigned APK (${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-android-apks.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: znet-sink
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/android-unsigned-host
+      ZNET_ANDROID_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: znet-sink
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/core
+          ref: ${{ needs.plan-android-apks.outputs.core_commit }}
+          path: core
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: '10'
@@ -57,7 +94,8 @@ jobs:
           cache-dependency-path: znet-sink/pnpm-lock.yaml
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          components: rustfmt
+          targets: ${{ matrix.rust_targets }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -69,102 +107,59 @@ jobs:
       - name: Install pinned Android tools
         run: |
           set -euo pipefail
-          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'ndk;27.3.13750724'
+          ndk_version=$(node scripts/android-build-target.mjs --ndk-version)
+          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' "ndk;$ndk_version"
           sudo apt-get update
-          sudo apt-get install -y libclang-dev
-          echo "$ANDROID_HOME/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
-          echo "ANDROID_USER_HOME=$RUNNER_TEMP/android-user" >> "$GITHUB_ENV"
-          echo "GRADLE_USER_HOME=$RUNNER_TEMP/znet-host-gradle" >> "$GITHUB_ENV"
-          mkdir -p "$RUNNER_TEMP/android-user"
-      - uses: gradle/actions/setup-gradle@v4
+          sudo apt-get install -y libclang-dev cmake
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bindgen_version=$(node scripts/android-build-target.mjs --bindgen-version "$ZNET_ANDROID_TARGET" release)
+          if [[ -n "$bindgen_version" ]]; then
+            cargo install --locked --version "$bindgen_version" bindgen-cli
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
+          echo "ZNET_DEBUG_STATE_PARENT=$RUNNER_TEMP/android-apk-private" >> "$GITHUB_ENV"
+          umask 077
+          mkdir "$RUNNER_TEMP/android-apk-private"
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
-      - name: Fetch locked Rust dependencies
-        run: |
-          cargo fetch --manifest-path src-tauri/Cargo.toml --locked
-          cargo fetch --manifest-path src-tauri/crates/mobile-runtime/Cargo.toml --locked
-      - name: Prepare target-specific dependency notices
-        run: |
-          set -euo pipefail
-          pnpm test:licenses
-          pnpm build
-          mkdir -p "$GRADLE_USER_HOME/init.d"
-          cp scripts/license-gradle.init.gradle "$GRADLE_USER_HOME/init.d/license-gradle.init.gradle"
-          node scripts/license-rust.mjs \
-            --target aarch64-linux-android \
-            --profile release \
-            --features "$ZNET_PRODUCT_FEATURES" \
-            --extra-manifest src-tauri/crates/mobile-runtime/Cargo.toml \
-            --extra-features "$ZNET_MOBILE_RUNTIME_FEATURES" \
-            --output "$RUNNER_TEMP/rust-license.json"
-          echo "ZNET_LICENSE_INVENTORY=$RUNNER_TEMP/rust-license.json" >> "$GITHUB_ENV"
-          echo "ZNET_REQUIRE_LICENSE_INVENTORY=1" >> "$GITHUB_ENV"
-          echo "TAURI_ZNET_LICENSE_INVENTORY=$RUNNER_TEMP/rust-license.json" >> "$GITHUB_ENV"
-          echo "TAURI_ZNET_REQUIRE_LICENSE_INVENTORY=1" >> "$GITHUB_ENV"
-          echo "ZNET_LICENSE_FRONTEND=$GITHUB_WORKSPACE/znet-sink/build/license-inventory.frontend.json" >> "$GITHUB_ENV"
-          echo "ORG_GRADLE_PROJECT_znetLicenseMergeScript=$GITHUB_WORKSPACE/znet-sink/scripts/license-native-merge.mjs" >> "$GITHUB_ENV"
-          echo "ORG_GRADLE_PROJECT_znetLicenseCargoInventory=$RUNNER_TEMP/rust-license.json" >> "$GITHUB_ENV"
-          echo "ORG_GRADLE_PROJECT_znetLicenseFrontendInventory=$GITHUB_WORKSPACE/znet-sink/build/license-inventory.frontend.json" >> "$GITHUB_ENV"
-          echo "ORG_GRADLE_PROJECT_znetLicenseMaterialsCache=$GITHUB_WORKSPACE/znet-sink/resources/licenses/authoritative-materials.json" >> "$GITHUB_ENV"
-      - name: Build the actual unsigned Release application host
-        run: |
-          set -euo pipefail
-          mkdir -p android-host-evidence
-          test ! -e "$ANDROID_USER_HOME/debug.keystore"
-          source scripts/android-plugin-toolchain.sh
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-          cargo build \
-            --manifest-path src-tauri/crates/mobile-runtime/Cargo.toml \
-            --locked \
-            --release \
-            --target aarch64-linux-android \
-            --target-dir "$CARGO_TARGET_DIR" \
-            --features "$ZNET_MOBILE_RUNTIME_FEATURES" \
-            2>&1 | tee android-host-evidence/mobile-runtime-build.log
-          mobile_runtime_so="$CARGO_TARGET_DIR/aarch64-linux-android/release/libznet_mobile_runtime.so"
-          test -f "$mobile_runtime_so"
-          jni_libs_dir="src-tauri/gen/android/app/src/main/jniLibs"
-          mkdir -p "$jni_libs_dir/arm64-v8a"
-          for existing_abi_dir in "$jni_libs_dir"/*; do
-            if test -d "$existing_abi_dir" && test "$(basename "$existing_abi_dir")" != "arm64-v8a"; then
-              rm -f -- "$existing_abi_dir/libznet_mobile_runtime.so"
-              rmdir -- "$existing_abi_dir" 2>/dev/null || true
-            fi
-          done
-          cp -f "$mobile_runtime_so" "$jni_libs_dir/arm64-v8a/libznet_mobile_runtime.so"
-          pnpm tauri android build --apk --target aarch64 --ci 2>&1 | tee android-host-evidence/unsigned-build.log
-          test ! -e "$ANDROID_USER_HOME/debug.keystore"
-          git diff --exit-code -- src-tauri/Cargo.lock src-tauri/tauri.android.conf.json src-tauri/gen/android/app/build.gradle.kts
-      - name: Test host WebView and native VPN policy
-        working-directory: znet-sink/src-tauri/gen/android
-        run: |
-          set -o pipefail
-          ./gradlew :app:testUniversalReleaseUnitTest :znet-native-io:testReleaseUnitTest --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/znet-sink/android-host-evidence/webview-policy-tests.log"
-          cp -R app/build/test-results "$GITHUB_WORKSPACE/znet-sink/android-host-evidence/host-test-results"
-      - name: Inspect package and assert it is unsigned
-        run: |
-          set -euo pipefail
-          apk=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
-          test -f "$apk"
-          python3 scripts/verify-unsigned-android-apk.py "$apk" | tee android-host-evidence/unsigned-verification.json
-          node scripts/license-artifact.mjs --apk "$apk" --frontend build/license-inventory.frontend.json --output android-host-evidence/license-inventory.actual.json --receipt android-host-evidence/license-artifact-receipt.json
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" > android-host-evidence/package-badging.txt
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump xmltree "$apk" AndroidManifest.xml > android-host-evidence/package-manifest.txt
-          python3 - android-host-evidence/package-badging.txt <<'PY'
-          import pathlib, re, sys
-          badging = pathlib.Path(sys.argv[1]).read_text()
-          assert "sdkVersion:'24'" in badging.splitlines(), "Unexpected minimum API"
-          assert "targetSdkVersion:'36'" in badging.splitlines(), "Unexpected target API"
-          assert re.search(r"^package: name='org\.zerodenet\.znetsink' ", badging, re.M), "Unexpected application ID"
-          manifest = pathlib.Path('android-host-evidence/package-manifest.txt').read_text()
-          assert not re.search(r'android:debuggable[^\n]*?(?:0xffffffff|true)\b', manifest), "Release must not be debuggable"
-          PY
-          cp "$apk" android-host-evidence/
-      - uses: actions/upload-artifact@v4
+      - name: Build and verify APK plus license evidence
+        run: bash scripts/build-android-unsigned.sh
+      - name: Remove private Android and Gradle state before upload
         if: always()
+        run: rm -rf -- "$RUNNER_TEMP/android-apk-private"
+      - uses: actions/upload-artifact@v4
+        if: success()
         with:
-          name: android-unsigned-host-evidence
+          name: android-unsigned-apk-${{ matrix.format }}
           path: znet-sink/android-host-evidence/
-          if-no-files-found: warn
+          if-no-files-found: error
+          overwrite: true
+
+  aggregate-android-apks:
+    needs: [plan-android-apks, build-android-apk]
+    if: github.event_name == 'workflow_dispatch'
+    name: Aggregate Android unsigned APK checksums
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: android-unsigned-apk-*
+          path: apk-artifacts
+          merge-multiple: false
+      - name: Verify every requested APK, receipt and checksum
+        env:
+          APK_FORMATS: ${{ inputs.apk_formats || 'all' }}
+          ZERO_CORE_COMMIT: ${{ needs.plan-android-apks.outputs.core_commit }}
+        run: |
+          python3 scripts/aggregate-android-apks.py --kind unsigned --selection "$APK_FORMATS" \
+            --source apk-artifacts --output apk-summary --commit "$GITHUB_SHA" --core-commit "$ZERO_CORE_COMMIT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-unsigned-summary
+          path: apk-summary/
+          if-no-files-found: error
+          overwrite: true

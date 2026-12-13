@@ -28,6 +28,8 @@ src-tauri/crates/mobile-runtime/target/
 .opencode/
 
 /android-debug-host-evidence/
+/android-host-evidence/
+/android-release-evidence/
 __pycache__/
 /src-tauri/gen/apple/
 /ios-host-evidence/

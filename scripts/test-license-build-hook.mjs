@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {tmpdir} from 'node:os';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {sha256} from './license-common.mjs';
+import {androidBuildFormat} from './android-build-target.mjs';
 const root=fileURLToPath(new URL('../',import.meta.url)),work=mkdtempSync(join(tmpdir(),'znet-license-rust-hook-'));
 try{
  // Resolve the same host build-dependency versions as the GUI. Cargo handles
@@ -73,5 +74,18 @@ try{
   {...forwarded,ZNET_REQUIRE_LICENSE_INVENTORY:'0'},
  ])if(run(ios,extra).status===0)throw new Error('Required debug inventory accepted missing/conflicting CLI inputs');
  if(run(prepared,{PROFILE:'debug'}).status===0)throw new Error('Required debug inventory accepted a profile mismatch');
+ const android=join(work,'android-inventories');mkdirSync(android);
+ const specs=androidBuildFormat('universal','release').targets;
+ for(const {triple} of specs)writeFileSync(join(android,`${triple}.json`),JSON.stringify({...prepared,target:{...prepared.target,triple}}));
+ const select=triple=>run(null,{TARGET:triple,ZNET_LICENSE_INVENTORY:android,TAURI_ZNET_LICENSE_INVENTORY:android});
+ for(const {triple} of specs) {
+  if(select(triple).status!==0)throw new Error('Valid per-ABI inventory directory rejected');
+  const embedded=JSON.parse(readFileSync(join(out,'license-inventory.rust.json'),'utf8'));
+  if(embedded.target.triple!==triple)throw new Error('Wrong per-ABI inventory selected');
+ }
+ rmSync(join(android,`${specs[1].triple}.json`));
+ if(select(specs[1].triple).status===0)throw new Error('Required per-ABI inventory accepted missing target');
+ writeFileSync(join(android,`${specs[1].triple}.json`),JSON.stringify(prepared));
+ if(select(specs[1].triple).status===0)throw new Error('Required per-ABI inventory accepted mislabeled target');
  console.log('Rust license build hook: direct/CLI-forwarded required debug and release, conflict/missing/target/features/input SHA/text tamper rejection, optional debug stub passed');
 }finally{rmSync(work,{recursive:true,force:true});}

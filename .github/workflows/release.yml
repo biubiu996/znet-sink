@@ -191,7 +191,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$GITHUB_SHA"
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json databaseId,isDraft,isPrerelease,tagName > "$RUNNER_TEMP/existing-release.json"; then
+            # A rerun must never overwrite a release that was already promoted.
+            python3 scripts/android_release.py draft-id --draft "$RUNNER_TEMP/existing-release.json" \
+              --version "${GITHUB_REF_NAME#v}" >/dev/null
             exit 0
           fi
           # GitHub also checks target_commitish workflow permissions when the
@@ -204,8 +208,59 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" "${args[@]}"
 
+  plan-android-release:
+    needs: [policy, prepare]
+    name: Plan versioned Android release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      core_commit: ${{ steps.core.outputs.commit }}
+    steps:
+      - name: Require Android release signing Secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z ${!name:-} ]]; then
+              echo "::error::$name secret is not set. Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD for signed Android releases."
+              exit 1
+            fi
+          done
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: plan
+        name: Validate tag metadata and derive the four Android formats
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/version-manifests.mjs check "$TAG_VERSION" "$(git rev-list --count HEAD)"
+          matrix=$(node scripts/android-build-target.mjs --matrix all release)
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/core
+          ref: ${{ vars.ANDROID_ZERO_CORE_REF || 'feat/android-mobile-core' }}
+          path: core
+          persist-credentials: false
+      - id: core
+        run: |
+          set -euo pipefail
+          commit=$(git -C core rev-parse HEAD)
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+
   build:
-    needs: [changelog, prepare]
+    needs: [changelog, prepare, plan-android-release]
     strategy:
       fail-fast: false
       matrix:
@@ -357,9 +412,150 @@ jobs:
           cp -f "$DMG_PATH" "$UPLOAD_PATH"
           gh release upload "$GITHUB_REF_NAME" "$UPLOAD_PATH" --repo "$GITHUB_REPOSITORY" --clobber
 
+  build-android-release:
+    needs: plan-android-release
+    name: Build and sign Android (${{ matrix.format }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-android-release.outputs.matrix) }}
+    defaults:
+      run:
+        working-directory: znet-sink
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/android-release
+      ZERO_CORE_COMMIT: ${{ needs.plan-android-release.outputs.core_commit }}
+      ZNET_ANDROID_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: znet-sink
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/core
+          ref: ${{ needs.plan-android-release.outputs.core_commit }}
+          path: core
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: znet-sink/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: ${{ matrix.rust_targets }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install pinned Android tools
+        run: |
+          set -euo pipefail
+          ndk_version=$(node scripts/android-build-target.mjs --ndk-version)
+          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' "ndk;$ndk_version"
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev cmake
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bindgen_version=$(node scripts/android-build-target.mjs --bindgen-version "$ZNET_ANDROID_TARGET" release)
+          if [[ -n "$bindgen_version" ]]; then
+            cargo install --locked --version "$bindgen_version" bindgen-cli
+          fi
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Build and verify unsigned Release without signing secrets
+        run: bash scripts/build-android-release.sh build --version "${GITHUB_REF_NAME#v}"
+      - name: Sign and verify final APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+          export ANDROID_RELEASE_STATE_PARENT="$RUNNER_TEMP/android-release-signing"
+          mkdir "$ANDROID_RELEASE_STATE_PARENT"
+          trap 'rm -rf -- "$ANDROID_RELEASE_STATE_PARENT"' EXIT
+          export ANDROID_KEYSTORE_PATH="$ANDROID_RELEASE_STATE_PARENT/keystore"
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH" 2>/dev/null; then
+            echo '::error::ANDROID_KEYSTORE_BASE64 is not valid base64.'
+            exit 1
+          fi
+          chmod 600 "$ANDROID_KEYSTORE_PATH"
+          unset ANDROID_KEYSTORE_BASE64
+          bash scripts/build-android-release.sh sign --version "${GITHUB_REF_NAME#v}"
+      - name: Delete private signing state
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/android-release-signing"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: android-release-apk-${{ matrix.format }}
+          path: |
+            znet-sink/android-release-evidence/znet-sink-*-android-${{ matrix.format }}.apk
+            znet-sink/android-release-evidence/release-verification.json
+            znet-sink/android-release-evidence/license-artifact-receipt.json
+            znet-sink/android-release-evidence/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
+  aggregate-android-release:
+    needs: [plan-android-release, build-android-release]
+    name: Aggregate signed Android APKs and upload to draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      manifest_sha256: ${{ steps.aggregate.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: android-release-apk-*
+          path: apk-artifacts
+          merge-multiple: false
+      - id: aggregate
+        name: Verify four signed APKs, one certificate and all receipts
+        env:
+          ZERO_CORE_COMMIT: ${{ needs.plan-android-release.outputs.core_commit }}
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          python3 scripts/aggregate-android-apks.py --kind release --version "$TAG_VERSION" \
+            --source apk-artifacts --output android-summary --commit "$GITHUB_SHA" --core-commit "$ZERO_CORE_COMMIT"
+          manifest_sha256=$(sha256sum android-summary/android-apk-manifest.json | cut -d ' ' -f1)
+          printf 'manifest_sha256=%s\n' "$manifest_sha256" >> "$GITHUB_OUTPUT"
+      - name: Upload the verified Android asset set to the matching draft only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json databaseId,isDraft,isPrerelease,tagName > draft.json
+          python3 scripts/android_release.py draft-id --draft draft.json --version "$TAG_VERSION" >/dev/null
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+            apk-artifacts/android-release-apk-*/znet-sink-"$TAG_VERSION"-android-*.apk \
+            "android-summary/znet-sink-$TAG_VERSION-android-SHA256SUMS.txt" android-summary/android-apk-manifest.json
+
   publish:
     name: Validate and publish release
-    needs: build
+    needs: [build, aggregate-android-release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -392,11 +588,24 @@ jobs:
       - name: Publish completed release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANDROID_MANIFEST_SHA256: ${{ needs.aggregate-android-release.outputs.manifest_sha256 }}
         shell: bash
         run: |
-          args=(--draft=false)
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json databaseId,isDraft,isPrerelease,tagName > draft.json
+          draft_id=$(python3 scripts/android_release.py draft-id --draft draft.json --version "$TAG_VERSION")
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern android-apk-manifest.json --output android-apk-manifest.json
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$draft_id/assets?per_page=100" > draft-assets.json
+          python3 scripts/android_release.py check-draft-assets --draft draft.json --assets draft-assets.json \
+            --manifest android-apk-manifest.json --manifest-sha256 "$ANDROID_MANIFEST_SHA256" \
+            --version "$TAG_VERSION" --commit "$GITHUB_SHA"
+
+          args=(--draft=false --latest=false)
           if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            args+=(--latest)
+            args=(--draft=false --latest)
           fi
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${args[@]}"
 

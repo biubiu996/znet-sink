@@ -1,8 +1,8 @@
 # Android Debug 安装与 USB 调试
 
 本指南对应 Draft PR #46 的开发宿主。Debug 可安装、可通过 Chrome 检查 WebView；
-它不含已接通的移动 VPN/内核运行服务。Android 最低 API24，默认 arm64，另有 x86 Debug
-构建路径；Galaxy S8 的
+本文不提供移动 VPN/内核的运行验收。Android 最低 API24，默认 arm64，也支持 32 位 ARM、
+64 位 x86、通用 APK 和 32 位 x86 Debug；Galaxy S8 的
 真实安装、键盘、返回、前后台和网络验收仍需设备执行。云端没有模拟器、AVD 或真机。
 
 ## 构建与产物
@@ -21,11 +21,11 @@ SDK/NDK和实际签名/许可校验链，另需官方 Rust `i686-linux-android` 
 ZNET_ANDROID_DEBUG_TARGET=i686 bash scripts/build-android-debug.sh
 ```
 
+也可将 `ZNET_ANDROID_DEBUG_TARGET` 设为 `armv7`、`x86_64` 或 `universal`。通用 APK
+包含 `arm64-v8a`、`armeabi-v7a` 和 `x86_64`，不包含 32 位 `x86`。
 选择必须一致贯穿 Cargo triple、Gradle ABI、许可清单、APK badging、全部 native ELF
-及最终回执；x86 必须是 ELF32/Intel80386，arm64 仍检查 ELF64/AArch64。未知目标、
-混合 ABI、伪装目录、错配许可或 Debug/Release 都拒绝。x86 仅开放 Debug，不将它扩展为
-独立 Release 发行能力。两种构建复用证据目录名，重复构建前须归档旧目录，保留各自 APK、
-SHA256及源码身份，不可拿旧 arm64 成功结果代替 x86。
+及最终回执。校验拒绝缺少 ABI、额外 ABI、错误的 ELF 架构、错配许可和 Debug/Release 错配。
+32 位 `x86` 仅开放 Debug；所有格式复用证据目录名，重复构建前须归档上一份证据。
 
 API30 x86 模拟器的实际安装、启动、WebView、文件与生命周期结果须另行记录；本轮 Mac
 离线，云端构建不会启动或操作该模拟器。打包成功不计为 App、API24 或 Galaxy S8 验收。
@@ -37,7 +37,7 @@ namespace 保持 `org.zerodenet.znetsink`；Android 安装 ID 是
 `org.zerodenet.znetsink.debug`，显示名称为 ZNet Sink Debug。不要混用这两个身份。
 Debug 开启 inspector，Release 显式关闭，Release 继续使用未签名独立检查链。
 
-`android-debug-host-evidence/` 包含 APK、`SHA256SUMS`、实际 apksigner/aapt/ZIP/ELF/DEX
+`android-debug-host-evidence/` 包含 `znet-sink-android-<格式>-debug.apk`、`SHA256SUMS`、实际 apksigner/aapt/ZIP/ELF/DEX
 收据、许可清单与测试日志。收据的 commit 只表示构建源码身份；设备执行字段保持 false。
 嵌入资产键是静态包证据，不能替代启动和页面渲染检查。Actions 下载的是证据 ZIP，
 ZIP 的 digest 与内部 APK 的 SHA-256 是两个不同值。解压后先执行：
@@ -59,7 +59,7 @@ sha256sum -c SHA256SUMS
 
 ```sh
 adb devices -l
-adb -s SERIAL install -r app-universal-debug.apk
+adb -s SERIAL install -r znet-sink-android-arm64-v8a-debug.apk
 adb -s SERIAL shell am start -n org.zerodenet.znetsink.debug/org.zerodenet.znetsink.MainActivity
 ```
 

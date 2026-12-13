@@ -42,9 +42,19 @@ pub fn emit(selected_features: &[&str]) {
     };
     let result = (|| -> Result<serde_json::Value, String> {
         build_input("ZNET_REQUIRE_LICENSE_INVENTORY")?;
-        let path = build_input("ZNET_LICENSE_INVENTORY")?
+        let input = build_input("ZNET_LICENSE_INVENTORY")?
             .ok_or("precollected-target-inventory-not-provided")?;
-        println!("cargo:rerun-if-changed={path}");
+        let input = Path::new(&input);
+        // A fat APK packages a union, but each Cargo invocation still embeds
+        // and validates its own exact-target inventory (never the union).
+        let path = if (target.ends_with("-android") || target.ends_with("-androideabi"))
+            && input.is_dir()
+        {
+            input.join(format!("{target}.json"))
+        } else {
+            input.to_path_buf()
+        };
+        println!("cargo:rerun-if-changed={}", path.display());
         let bytes = fs::read(&path).map_err(|_| "precollected-inventory-unreadable")?;
         if bytes.len() > 16 * 1024 * 1024 {
             return Err("precollected-inventory-exceeds-budget".into());

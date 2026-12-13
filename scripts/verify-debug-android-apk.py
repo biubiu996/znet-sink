@@ -65,7 +65,9 @@ PERMISSION_PURPOSES = {
     "android.permission.CAMERA": "Optional camera access for in-app QR subscription scanning via WebView getUserMedia; hardware not required",
 }
 MAX_APK = 1024 * 1024 * 1024
-TARGETS = json.loads(pathlib.Path(__file__).with_name("android-build-targets.json").read_text())
+REGISTRY = json.loads(pathlib.Path(__file__).with_name("android-build-targets.json").read_text())
+TARGETS = REGISTRY["targets"]
+REQUIRED_LIBRARIES = ("libgui_lib.so", "libznet_mobile_runtime.so")
 
 
 def target_for_abi(expected_abi):
@@ -73,6 +75,22 @@ def target_for_abi(expected_abi):
     if len(matches) != 1:
         raise ValueError("Unsupported expected Android ABI")
     return matches[0]
+
+
+def expected_abis(value):
+    abis = value.split(",") if isinstance(value, str) else list(value)
+    if not abis or len(abis) != len(set(abis)):
+        raise ValueError("Expected ABIs must be nonempty and unique")
+    for abi in abis:
+        target_for_abi(abi)
+    return abis
+
+
+def add_abi_argument(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--expected-abi", default="arm64-v8a",
+                       help="Exact native ABI set, also accepts comma-separated ABIs")
+    group.add_argument("--expected-abis", dest="expected_abi", help="Comma-separated exact native ABI set")
 
 
 def digest(path):
@@ -127,20 +145,20 @@ def verify_signature(output):
             "schemes": {name: value == "true" for name, value in schemes}}
 
 
-def verify_badging(output, expected_abi="arm64-v8a"):
-    target_for_abi(expected_abi)
+def verify_badging(output, expected_abi="arm64-v8a", application_id=APP_ID):
+    abis = expected_abis(expected_abi)
     def exactly(pattern, expected, description):
         if re.findall(pattern, output, re.M) != [expected]:
             raise ValueError("Unexpected " + description)
-    exactly(r"^package: name='([^']+)'[^\r\n]*$", APP_ID, "application ID")
+    exactly(r"^package: name='([^']+)'[^\r\n]*$", application_id, "application ID")
     exactly(r"^sdkVersion:'([^']+)'\s*$", "24", "minimum API")
     exactly(r"^targetSdkVersion:'([^']+)'\s*$", "36", "target API")
     exactly(r"^launchable-activity: name='([^']+)'[^\r\n]*$", ACTIVITY, "launchable activity")
-    native = re.findall(r"^native-code:\s*(.*?)\s*$", output, re.M)
-    if native != [f"'{expected_abi}'"]:
-        raise ValueError("Badging must declare only the expected ABI")
-    return {"applicationId": APP_ID, "minimumSdk": 24, "targetSdk": 36,
-            "launchableActivity": ACTIVITY, "abis": [expected_abi]}
+    native = re.findall(r"^native-code:[ \t]*(.*)$", output, re.M)
+    if len(native) != 1 or sorted(native[0].split()) != sorted(f"'{abi}'" for abi in abis):
+        raise ValueError("Badging must declare exactly the expected ABIs")
+    return {"applicationId": application_id, "minimumSdk": 24, "targetSdk": 36,
+            "launchableActivity": ACTIVITY, "abis": abis}
 
 
 def verify_debuggable(output):
@@ -183,6 +201,7 @@ def verify_jni_exports(native, expected_entries=JNI_ENTRY_POINTS):
         section_format, symbol_format = "<IIQQQQIIQQ", "<IBBHQQ"
     else:
         raise ValueError("Unsupported ELF class for JNI export evidence")
+    arm_elf = elf_class == 1 and struct.unpack_from("<H", native, 18)[0] == TARGETS["armv7"]["elfMachine"]
     if (not section_count or section_bytes != struct.calcsize(section_format)
             or section_offset < (64 if elf_class == 2 else 52) or section_offset + section_count * section_bytes > len(native)):
         raise ValueError("Invalid ELF section table for JNI export evidence")
@@ -217,6 +236,9 @@ def verify_jni_exports(native, expected_entries=JNI_ENTRY_POINTS):
             value, function_size = (symbol[1], symbol[2]) if elf_class == 1 else (symbol[4], symbol[5])
             if info != 0x12 or visibility & 3 or not 0 < section_index < len(sections):
                 raise ValueError("JNI entry point is not a defined public ELF function")
+            # ARM's low bit marks Thumb mode; it is not part of the code address.
+            if arm_elf:
+                value &= ~1
             implementation = sections[section_index]
             if (implementation[1] != 1 or not implementation[2] & 4 or not function_size
                     or implementation[4] + implementation[5] > len(native)
@@ -438,9 +460,8 @@ def verify_platform_manifest(output, application_id=APP_ID):
 
 
 def verify_contents(apk, expected_abi="arm64-v8a"):
-    target = target_for_abi(expected_abi)
-    host_library = f"lib/{expected_abi}/libgui_lib.so"
-    vpn_runtime_library = f"lib/{expected_abi}/libznet_mobile_runtime.so"
+    abis = expected_abis(expected_abi)
+    targets = {abi: target_for_abi(abi) for abi in abis}
     with zipfile.ZipFile(apk) as archive:
         entries = archive.infolist()
         names = [entry.filename for entry in entries]
@@ -454,29 +475,34 @@ def verify_contents(apk, expected_abi="arm64-v8a"):
                 raise ValueError("Unsafe APK ZIP entry")
         if sum(entry.file_size for entry in entries) > MAX_APK:
             raise ValueError("Expanded APK exceeds budget")
-        required = {"AndroidManifest.xml", "classes.dex", host_library, vpn_runtime_library, "assets/tauri.conf.json"}
+        required = {"AndroidManifest.xml", "classes.dex", "assets/tauri.conf.json"}
+        required.update(f"lib/{abi}/{library}" for abi in abis for library in REQUIRED_LIBRARIES)
         if not required.issubset(names) or archive.testzip() is not None:
             raise ValueError("Incomplete or corrupt APK ZIP")
-        libraries = [name for name in names if name.startswith("lib/") and name.endswith(".so")]
-        if not libraries or any(name.split("/")[1] != expected_abi for name in libraries):
-            raise ValueError("APK must contain only the expected native ABI")
-        for library in libraries:
+        for library in names:
+            if not library.startswith("lib/") or library == "lib/":
+                continue
+            parts = library.split("/")
+            if parts[1] not in targets:
+                raise ValueError("Unexpected native ABI directory in APK")
+            if not library.endswith(".so"):
+                continue
+            if len(parts) != 3:
+                raise ValueError("Native library must be directly inside its APK ABI directory")
+            target = targets[parts[1]]
             with archive.open(library) as handle:
                 header = handle.read(64)
             if (len(header) < target["elfHeaderBytes"]
                     or header[:6] != b"\x7fELF" + bytes([target["elfClass"], 1])
-                    or struct.unpack_from("<HH", header, 16) != (3, target["elfMachine"])):
-                raise ValueError("Native payload ELF class or machine mismatches the expected ABI")
+                    or struct.unpack_from("<HH", header, 16) != (3, target["elfMachine"])
+                    or struct.unpack_from("<H", header, 52 if target["elfClass"] == 2 else 40)[0] != target["elfHeaderBytes"]):
+                raise ValueError(f"Native payload ELF header mismatches ABI: {library}")
         dex_names = [name for name in names if re.fullmatch(r"classes(?:[2-9]|[1-9]\d+)?\.dex", name)]
         if sum(archive.getinfo(name).file_size for name in dex_names) > 256 * 1024 * 1024:
             raise ValueError("APK DEX contents exceed budget")
         defined = set().union(*(dex_defined_entries(archive.read(name)) for name in dex_names))
         if not set(ENTRY_POINTS).issubset(defined):
             raise ValueError("APK lacks required activity, document, job, vpn or installer entry points")
-        native = archive.read(host_library)
-        jni_exports = verify_jni_exports(native, JNI_ENTRY_POINTS)
-        vpn_runtime_native = archive.read(vpn_runtime_library)
-        vpn_runtime_jni_exports = verify_jni_exports(vpn_runtime_native, VPN_RUNTIME_JNI_ENTRY_POINTS)
         try:
             config = json.loads(archive.read("assets/tauri.conf.json"))
         except (ValueError, UnicodeError) as error:
@@ -485,7 +511,7 @@ def verify_contents(apk, expected_abi="arm64-v8a"):
             raise ValueError("Packaged Tauri configuration has the wrong application ID")
         build = config.get("build")
         if not isinstance(build, dict) or build.get("devUrl") is not None:
-            raise ValueError("Debug APK must bundle frontend without a development URL")
+            raise ValueError("APK must bundle frontend without a development URL")
         # Locked tauri-codegen::EmbeddedAssets::to_tokens embeds these production
         # asset-map keys alongside include_bytes! payloads in this native library.
         # This is packaged-key evidence, not execution/rendering or source attestation.
@@ -493,27 +519,35 @@ def verify_contents(apk, expected_abi="arm64-v8a"):
                     rb"/_app/immutable/entry/start\.[A-Za-z0-9_-]+\.js",
                     rb"/_app/immutable/nodes/0\.[A-Za-z0-9_-]+\.js",
                     rb"/_app/immutable/nodes/2\.[A-Za-z0-9_-]+\.js"]
-        keys = []
-        if b"/index.html" not in native:
-            raise ValueError("Bundled frontend index asset key is missing")
-        for pattern in patterns:
-            found = re.search(pattern, native)
-            if not found:
+        per_abi = {}
+        for abi, target in targets.items():
+            native = archive.read(f"lib/{abi}/libgui_lib.so")
+            runtime = archive.read(f"lib/{abi}/libznet_mobile_runtime.so")
+            jni_exports = verify_jni_exports(native, JNI_ENTRY_POINTS)
+            runtime_exports = verify_jni_exports(runtime, VPN_RUNTIME_JNI_ENTRY_POINTS)
+            if b"/index.html" not in native:
+                raise ValueError("Bundled frontend index asset key is missing")
+            matches = [re.search(pattern, native) for pattern in patterns]
+            if not all(matches):
                 raise ValueError("Bundled production frontend asset keys are missing")
-            keys.append(found[0].decode("ascii"))
-        return {"abi": expected_abi, "targetTriple": target["triple"], "nativeLibrarySha256": hashlib.sha256(native).hexdigest(),
-                "vpnRuntimeLibrarySha256": hashlib.sha256(vpn_runtime_native).hexdigest(),
+            per_abi[abi] = {
+                "targetTriple": target["triple"], "nativeLibrarySha256": hashlib.sha256(native).hexdigest(),
+                "vpnRuntimeLibrarySha256": hashlib.sha256(runtime).hexdigest(),
+                "jniFunctionExports": jni_exports, "vpnRuntimeJniFunctionExports": runtime_exports,
+                "frontend": {"storage": "tauri-native-embedded-assets", "index": "/index.html",
+                             "observedEmbeddedAssetKeys": [match[0].decode("ascii") for match in matches],
+                             "evidence": "packaged-asset-keys-only", "developmentUrlAbsent": True,
+                             "executionVerified": False},
+            }
+            del native, runtime
+        legacy = {"abi": abis[0], **per_abi[abis[0]]} if len(abis) == 1 else {}
+        return {**legacy, "abis": abis, "nativeByAbi": per_abi,
                 "nativeDocumentsPackaged": True, "nativeBackgroundJobsPackaged": True, "nativeAppInstallerPackaged": True,
                 "nativeVpnRuntimePackaged": True,
-                "jniFunctionExports": jni_exports,
-                "vpnRuntimeJniFunctionExports": vpn_runtime_jni_exports,
                 "jniEvidence": "defined-public-ELF-dynamic-functions-only",
                 "dexEvidence": "defined-class-identity-through-DEX-class-type-string-tables",
                 "nativeEntryPoints": [entry.decode("ascii") for entry in ENTRY_POINTS],
-                "frontend": {"storage": "tauri-native-embedded-assets", "index": "/index.html",
-                             "observedEmbeddedAssetKeys": keys, "evidence": "packaged-asset-keys-only",
-                             "developmentUrlAbsent": True,
-                             "executionVerified": False}, "zipIntegrity": "all-entry-crc-verified"}
+                "zipIntegrity": "all-entry-crc-verified"}
 
 
 def verify_debug(apk, build_tools, expected_commit, receipt, expected_abi="arm64-v8a"):
@@ -541,6 +575,11 @@ def verify_debug(apk, build_tools, expected_commit, receipt, expected_abi="arm64
               "packageProof": {"badgingSha256": hashlib.sha256(badging.encode()).hexdigest(),
                                "manifestXmltreeSha256": hashlib.sha256(manifest.encode()).hexdigest()},
               **contents}
+    write_receipt(receipt, result)
+    return result
+
+
+def write_receipt(receipt, result):
     # No receipt is published on failure. Atomic replacement also prevents partial JSON.
     receipt.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
@@ -556,7 +595,6 @@ def verify_debug(apk, build_tools, expected_commit, receipt, expected_abi="arm64
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    return result
 
 
 def main():
@@ -564,7 +602,7 @@ def main():
     parser.add_argument("apk", type=pathlib.Path)
     parser.add_argument("--build-tools", type=pathlib.Path, required=True)
     parser.add_argument("--expected-commit", required=True)
-    parser.add_argument("--expected-abi", choices=[target["abi"] for target in TARGETS.values()], default="arm64-v8a")
+    add_abi_argument(parser)
     parser.add_argument("--receipt", type=pathlib.Path, required=True)
     args = parser.parse_args()
     try:
