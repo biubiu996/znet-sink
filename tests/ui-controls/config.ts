@@ -13,12 +13,14 @@ import type {
   RemoveProxyConfigOutcome,
   RuleSetUpdateSummary,
   SaveUserRuleSetInput,
+  SubscriptionOptions,
   SyncAllOutcome,
   SyncProxyConfigOutcome,
   UpdateProxyConfigInput,
   UserRuleSet,
   UserRuleSetLibrary,
 } from '../../src/lib/types/domain';
+import type { AppConfigPatch, AppLocalProxyConfig } from '../../src/lib/types/app-config';
 import type { CoreKernelInfo } from '../../src/lib/types/core';
 
 const builtinRuleSets: BuiltinRuleSet[] = [
@@ -91,11 +93,24 @@ export const getAppErrorMessage = (error: unknown, fallback: string) => (error a
 export const getAppErrorInfo = (error: unknown, fallback: string) => ({ code: (error as { code?: string })?.code, message: getAppErrorMessage(error, fallback) });
 export const handleAppError = (_error: unknown, _fallback: string) => {};
 import { getTunConfig, store } from './tun-state.svelte';
-export { applyFixtureTun as applyTunSettings } from './tun-state.svelte';
-const endpointConfig = () => ({ localProxy: {
-  host: '127.0.0.2', port: 8899,
-  sourceProxyConfigId: new URLSearchParams(location.search).has('custom') ? 'custom-profile' : null,
-} });
+const customEndpoint = new URLSearchParams(location.search).has('custom');
+let fixtureLocalProxy: AppLocalProxyConfig = customEndpoint
+  ? { host: '127.0.0.2', port: 8899 }
+  : { host: '127.0.0.1', port: 7890 };
+const endpointConfig = async () => {
+  const config = await getTunConfig();
+  return {
+    ...config,
+    systemProxy: {
+      ...config.systemProxy,
+      localProxy: {
+        ...fixtureLocalProxy,
+        // This old observation must not affect ownership or editability.
+        ...(customEndpoint ? { sourceProxyConfigId: 'custom-profile' } : {}),
+      },
+    },
+  };
+};
 let precedenceOverrides = {listener:false,dns:false,tun:false,urlTest:false,bypass:false,rules:false};
 let menuUi: { uiMode: string; hiddenMenuKeys: string[]; endpointsMenuVisible?: boolean } = {
   uiMode: 'pro', hiddenMenuKeys: new URLSearchParams(location.search).has('menu-hidden') ? ['endpoints'] : [],
@@ -148,12 +163,13 @@ import { capabilityFixture, healthFixture } from './kernel-capabilities';
 const isCapabilitiesPanel = () => new URLSearchParams(location.search).get('panel') === 'capabilities';
 export const getGuiCoreHealth = async () => isCapabilitiesPanel() ? healthFixture() : ({ engineVersion: getFixtureKernelState().runningVersion });
 export const updateAppConfig = async (input?: unknown) => {
-  if (new URLSearchParams(location.search).get('panel') === 'dns') {
+  const params = new URLSearchParams(location.search);
+  if (params.get('panel') === 'dns') {
     const patch = input as import('../../src/lib/types/app-config').AppConfigPatch;
     window.dispatchEvent(new CustomEvent('fixture-save', { detail: patch }));
     return { ...await getAppConfig(), ...patch };
   }
-  if (new URLSearchParams(location.search).get('mode') === 'endpoint-menu') {
+  if (params.get('mode') === 'endpoint-menu') {
     window.dispatchEvent(new CustomEvent('fixture-save', { detail: input }));
     await new Promise<void>(resolve => window.addEventListener('fixture-finish-menu-write', () => resolve(), { once: true }));
     menuUi = { ...menuUi, ...(input as { ui: typeof menuUi }).ui };
@@ -162,12 +178,19 @@ export const updateAppConfig = async (input?: unknown) => {
     store.interactionSurface.navigation.set('endpoints', { key: 'endpoints', category: 'navigation', visible, operable: visible, readonly: !visible });
     return getAppConfig();
   }
-  if (new URLSearchParams(location.search).get('mode') === 'precedence') {
+  if (params.get('panel') === 'endpoint' && params.get('mode') !== 'precedence') {
+    const patch = (input as AppConfigPatch | undefined)?.systemProxy?.localProxy;
+    if (!patch) throw new Error('Expected a systemProxy.localProxy patch');
+    fixtureLocalProxy = { ...fixtureLocalProxy, ...patch };
+    window.dispatchEvent(new CustomEvent('fixture-save', { detail: input }));
+    return endpointConfig();
+  }
+  if (params.get('mode') === 'precedence') {
     precedenceOverrides = {...precedenceOverrides,...(input as {overrides:typeof precedenceOverrides}).overrides};
     window.dispatchEvent(new CustomEvent('fixture-save',{detail:input}));
     return getAppConfig();
   }
-  if (['endpoint', 'url-test'].includes(new URLSearchParams(location.search).get('panel') ?? '')) {
+  if (params.get('panel') === 'url-test') {
     window.dispatchEvent(new CustomEvent('fixture-save', { detail: input }));
     return input;
   }
@@ -197,6 +220,40 @@ const profiles: ProxyConfig[] = ['main', 'work'].map((id, i) => ({
   updatedAtUnixMs: 1,
   capabilities: { hasProxyNodes: true, hasProxyGroups: true, hasRouteRules: false, hasRuleSets: false, hasSelector: true, hasUrlTest: true, featureKeys: [] },
 }));
+const fixtureParams = new URLSearchParams(location.search);
+if (fixtureParams.get('panel') === 'subscriptions') {
+  const subscription: SubscriptionOptions = {
+    url: 'https://sub.example.test/fixture', enabled: false, updateIntervalSecs: 3600, format: 'auto',
+  };
+  if (fixtureParams.get('mode') === 'managed-usage') {
+    const managed: ProxyConfig = {
+      ...structuredClone(profiles[0]),
+      id: 'managed-connect', name: '狗梯 / Developer Licenses', position: profiles.length,
+      subscription: {
+        ...subscription, usedBytes: 375, totalBytes: 1000,
+        expireAtUnixMs: Date.now() + 30 * 86_400_000,
+        lastUpdatedAtUnixMs: Date.UTC(2026, 8, 26), lastCheckedAtUnixMs: Date.UTC(2026, 8, 26),
+      },
+      managedSource: {
+        pluginId: 'org.zerodenet.connect.znet-sink', providerId: 'fixture-provider',
+        remoteSubscriptionId: 'fixture-license', sourceName: '狗梯', sealed: true,
+      },
+    };
+    profiles.push(managed);
+    window.addEventListener('fixture-subscription-synced', (event) => {
+      const at = (event as CustomEvent<number>).detail;
+      managed.subscription!.lastUpdatedAtUnixMs = at;
+      managed.subscription!.lastCheckedAtUnixMs = at;
+      managed.updatedAtUnixMs = at;
+    });
+  }
+  if (fixtureParams.get('mode') === 'paused-subscription') {
+    profiles.push({
+      ...structuredClone(profiles[0]),
+      id: 'paused', name: '自动暂停仍可手动', position: profiles.length, subscription,
+    });
+  }
+}
 const isDesktopGuideFixture = () => new URLSearchParams(location.search).get('panel') === 'desktop-guide';
 if (isDesktopGuideFixture() && !new URLSearchParams(location.search).has('existing-profile')) {
   profiles.splice(0);
@@ -488,12 +545,15 @@ export const addSubscriptionConfig = async (input: AddSubscriptionInput): Promis
   created.subscription = { url: input.url, enabled: input.enabled ?? true, updateIntervalSecs: input.updateIntervalSecs ?? 3600, format: 'auto' };
   return { config: created, contentUpdated: true, ruleSetsUpdated: 0, applyOutcome: null };
 };
-export const syncSubscriptionConfig = async (id: string): Promise<SyncProxyConfigOutcome> => ({
-  config: await getProxyConfig(id),
-  contentUpdated: true,
-  ruleSetsUpdated: 0,
-  applyOutcome: null,
-});
+export const syncSubscriptionConfig = async (id: string): Promise<SyncProxyConfigOutcome> => {
+  if (fixtureParams.get('panel') === 'subscriptions') {
+    const config = profiles.find((profile) => profile.id === id);
+    if (!config?.subscription || config.managedSource) throw new Error('Expected an ordinary subscription');
+    window.dispatchEvent(new CustomEvent('fixture-subscription-manual-sync', { detail: id }));
+    return { config: structuredClone(config), contentUpdated: false, ruleSetsUpdated: 0, applyOutcome: null };
+  }
+  return { config: await getProxyConfig(id), contentUpdated: true, ruleSetsUpdated: 0, applyOutcome: null };
+};
 export const syncAllSubscriptionConfigs = async (): Promise<SyncAllOutcome> => ({
   total: 0,
   succeeded: 0,

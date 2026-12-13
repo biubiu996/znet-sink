@@ -7,19 +7,26 @@ test('client endpoint remains editable when a legacy profile source marker exist
   await expect(page.getByRole('textbox', { name: '代理监听端口' })).toHaveValue('8899');
   await expect(page.getByRole('textbox', { name: '代理监听端口' })).toBeEnabled();
   await expect(page.getByRole('button', { name: '应用', exact: true })).toBeEnabled();
-  await expect(page.getByText('切换配置后仍使用此设置', {exact:false})).toBeVisible();
+  await expect(page.getByText('客户端全局设置 · 所有代理配置共用', { exact: true })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });
 
 test('managed endpoint rejects partial numbers and saves an exact numeric port', async ({ page }) => {
   await page.goto('/?panel=endpoint', {waitUntil:'domcontentloaded', timeout:60_000});
   const port = page.getByRole('textbox', { name: '代理监听端口' });
   const save = page.getByRole('button', { name: '应用', exact: true });
+  await expect(port).toHaveValue('7890');
   await port.fill('9000bad');
   await save.click();
   await expect(page.getByRole('alert')).toContainText('监听端口必须');
   await expect(page.getByLabel('保存结果')).toBeEmpty();
   await port.fill('9000');
   await save.click();
-  await expect(page.getByLabel('保存结果')).toContainText('"localProxy.port":9000');
-  await expect(page.getByRole('button', { name: '已应用', exact: true })).toBeVisible();
+  await expect(page.getByLabel('保存结果')).toHaveText(JSON.stringify({
+    systemProxy: { localProxy: { host: '127.0.0.1', port: 9000 } },
+  }));
+  await expect(port).toHaveValue('9000');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '已保存，启动后生效', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '已应用', exact: true })).toHaveCount(0);
 });

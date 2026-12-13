@@ -1,6 +1,8 @@
 import type { AppConfig, AppTunConfigPatch } from '../../src/lib/types/app-config';
+import type { ApplyOutcome } from '../../src/lib/types/domain';
 
-const mode = new URLSearchParams(window.location.search).get('mode');
+const params = new URLSearchParams(window.location.search);
+const mode = params.get('mode');
 export const guiState = $state({
   systemProxyRecoveryOpen: false,
   openSystemProxyRecovery() { guiState.systemProxyRecoveryOpen = true; },
@@ -86,10 +88,18 @@ let config = {
 } as unknown as AppConfig;
 
 export const getTunConfig = async () => structuredClone(config);
-export async function applyFixtureTun(patch: AppTunConfigPatch): Promise<AppConfig> {
-  // Keep the UI busy long enough to test duplicate-submit protection.
-  await new Promise((resolve) => setTimeout(resolve, 400));
-  if (mode === 'failure') throw { code: 'internal', message: '路由安装失败；已恢复旧 TUN 配置' };
+export async function applyFixtureTun(patch: AppTunConfigPatch): Promise<[AppConfig, ApplyOutcome]> {
+  if (params.has('hold-apply')) {
+    await new Promise<void>((resolve) => {
+      window.addEventListener('fixture-finish-tun-apply', () => resolve(), { once: true });
+    });
+  }
+  const trigger = 'app-settings-changed';
+  if (mode === 'failure') {
+    return [structuredClone(config), {
+      status: 'failed', trigger, message: '应用失败，已恢复原保存配置与运行状态：路由安装失败',
+    }];
+  }
   const currentTun = config.systemProxy.tun;
   config = {
     ...config,
@@ -103,8 +113,8 @@ export async function applyFixtureTun(patch: AppTunConfigPatch): Promise<AppConf
       },
     },
   };
-  window.dispatchEvent(new CustomEvent('fixture-save', { detail: config.systemProxy.tun }));
-  return structuredClone(config);
+  window.dispatchEvent(new CustomEvent('fixture-save', { detail: { systemProxy: { tun: patch } } }));
+  return [structuredClone(config), { status: mode === 'stopped' ? 'not-submitted' : 'succeeded', trigger }];
 }
 
 export const getGuiTunStatus = async () => ({ ...guiState.tunStatus, ipv4Egress:{availability:'available'},ipv6Egress:{availability:'unavailable'} });

@@ -25,26 +25,32 @@ test.beforeEach(async ({ page }) => {
 });
 
 test('running TUN settings can be edited and applied without manual toggling', async ({ page }) => {
-  await page.goto('/?panel=tun');
-  const exclusions = page.getByRole('textbox', { name: 'TUN 接管网段' });
-  await expect(exclusions).toBeEnabled();
+  await page.goto('/?panel=tun&hold-apply=1');
+  const cidrs = page.getByRole('textbox', { name: 'TUN 接管网段' });
+  await expect(cidrs).toBeEnabled();
   await expect(page.getByText('保存后会自动重建 TUN', { exact: false })).toBeVisible();
-  await exclusions.fill('16.0.0.0/8\n203.0.113.10/32');
+  await cidrs.fill('16.0.0.0/8\n203.0.113.10/32');
   await page.getByRole('button', { name: '保存并应用' }).click();
-  await expect(page.getByRole('button', { name: '应用中...' })).toBeDisabled();
-  await expect(exclusions).toBeDisabled();
+  await expect(page.getByRole('button', { name: '应用中...', exact: true })).toBeDisabled();
+  await expect(cidrs).toBeDisabled();
+  await expect(page.getByLabel('保存结果')).toBeEmpty();
+  await page.evaluate(() => window.dispatchEvent(new Event('fixture-finish-tun-apply')));
   await expect(page.getByRole('button', { name: '已应用', exact: true })).toBeEnabled();
-  await expect(page.getByLabel('保存结果')).toContainText('203.0.113.10/32');
-  await expect(exclusions).toBeEnabled();
+  await expect(page.getByLabel('保存结果')).toContainText('"includeCidrs":["16.0.0.0/8","203.0.113.10/32"]');
+  await expect(cidrs).toBeEnabled();
 });
 
 test('apply failure remains visible and does not report saved', async ({ page }) => {
   await page.goto('/?panel=tun&mode=failure');
-  await page.getByRole('textbox', { name: 'TUN 接管网段' }).fill('203.0.113.10/32');
+  const cidrs = page.getByRole('textbox', { name: 'TUN 接管网段' });
+  await cidrs.fill('203.0.113.10/32');
   await page.getByRole('button', { name: '保存并应用' }).click();
-  await expect(page.getByRole('alert')).toContainText('已恢复旧 TUN 配置');
+  const alert = page.getByRole('alert');
+  await expect(alert).toContainText('内核拒绝应用配置');
+  await expect(alert).toContainText('已恢复原保存配置与运行状态：路由安装失败');
   await expect(page.getByRole('button', { name: /^(已应用|已保存，启动后生效)$/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '保存并应用' })).toBeEnabled();
+  await expect(cidrs).toHaveValue('203.0.113.10/32');
   await expect(page.getByLabel('保存结果')).toBeEmpty();
 });
 

@@ -1,6 +1,8 @@
 // Scoped deterministic IO fixtures. These never invoke Tauri, DNS or a kernel.
 export * from './config';
 import * as base from './config';
+import { applyFixtureTun } from './tun-state.svelte';
+import { checkApply } from '../../src/lib/services/apply-outcome';
 import type { AppConfig, AppConfigPatch } from '../../src/lib/types/app-config';
 import type { ApplyOutcome } from '../../src/lib/types/domain';
 
@@ -43,6 +45,11 @@ export async function updateAppConfigWithOutcome(
   patch: AppConfigPatch,
 ): Promise<[AppConfig, ApplyOutcome | null]> {
   if (!enabled()) {
+    if (new URLSearchParams(location.search).get('panel') === 'tun' && patch.systemProxy?.tun) {
+      const result = await applyFixtureTun(patch.systemProxy.tun);
+      checkApply(result[1]);
+      return result;
+    }
     const updated = (await base.updateAppConfig(patch)) as AppConfig;
     return [updated, null];
   }
