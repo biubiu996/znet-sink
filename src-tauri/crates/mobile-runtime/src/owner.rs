@@ -150,9 +150,18 @@ pub struct RuntimeEvidenceSnapshot {
     pub last_error: Option<String>,
 }
 
+/// Private readback published by the original owner, never by a JNI waiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetirementState {
+    Pending,
+    Confirmed,
+    IsolationRequired,
+}
+
 pub(crate) struct Shared {
     pub(crate) status: watch::Sender<Status>,
     stop: watch::Sender<bool>,
+    retirement: watch::Sender<RetirementState>,
     config_revision: AtomicU64,
     external_tun_state: AtomicU8,
     protected_egress: AtomicBool,
@@ -262,6 +271,7 @@ impl RuntimeOwner {
         let shared = Arc::new(Shared {
             status,
             stop,
+            retirement: watch::channel(RetirementState::Pending).0,
             config_revision: AtomicU64::new(1),
             external_tun_state: AtomicU8::new(ExternalTunState::Detached as u8),
             protected_egress: AtomicBool::new(false),
@@ -313,13 +323,27 @@ impl RuntimeOwner {
                         startup_for_run,
                     ))
                 }));
+                if outcome.is_err() {
+                    background.retirement.send_replace(RetirementState::IsolationRequired);
+                    background.set_last_error(Some(ERR_RUNTIME_PANICKED.into()));
+                    let identity = background.status.borrow().identity.clone();
+                    publish(&background, Phase::Failed, identity, Some(Error::CoreFailure));
+                    if let Some(tx) = startup_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                        let _ = tx.send(Err(Error::ResultUnknown));
+                    }
+                }
                 // Tokio shutdown_timeout cannot confirm completion of leaked
                 // blocking tasks. Drop on this owner thread and publish Stopped
                 // / Failed (and send any startup Err) only after actual disposal.
                 drop(executor);
                 purge_allocator_memory(true);
                 match outcome {
-                    Ok(Ok(identity)) => publish(&background, Phase::Stopped, Some(identity), None),
+                    Ok(Ok((identity, had_fault))) => {
+                        background.retirement.send_replace(RetirementState::Confirmed);
+                        if !had_fault {
+                            publish(&background, Phase::Stopped, Some(identity), None);
+                        }
+                    }
                     Ok(Err(error)) => {
                         let identity = background.status.borrow().identity.clone();
                         publish(&background, Phase::Failed, identity, Some(error.clone()));
@@ -331,23 +355,7 @@ impl RuntimeOwner {
                             let _ = tx.send(Err(error));
                         }
                     }
-                    Err(_) => {
-                        background.set_last_error(Some(ERR_RUNTIME_PANICKED.into()));
-                        let identity = background.status.borrow().identity.clone();
-                        publish(
-                            &background,
-                            Phase::Failed,
-                            identity,
-                            Some(Error::CoreFailure),
-                        );
-                        if let Some(tx) = startup_slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .take()
-                        {
-                            let _ = tx.send(Err(Error::CoreFailure));
-                        }
-                    }
+                    Err(_) => {}
                 }
             })
             .map_err(|_| (Error::ExecutorUnavailable, None))?;
@@ -419,33 +427,11 @@ impl RuntimeOwner {
         }
     }
 
-    /// Android may reuse the proxy-only slot after an engine shutdown error
-    /// only if the owner thread has actually disposed its executor and no
-    /// external TUN was left attached or detaching. Do not infer this from a
-    /// failed snapshot's `external_tun_attached`, which is false outside Spawned.
     #[cfg(any(target_os = "android", test))]
-    pub(crate) async fn shutdown_android(&mut self) -> Result<Status, Error> {
-        let result = self.shutdown().await;
-        if !matches!(result, Err(Error::CoreFailure))
-            || self.shared.external_tun_state() != ExternalTunState::Detached
-            || self.evidence().last_error.as_deref() != Some(ERR_RUNTIME_STOP_FAILED)
-        {
-            return result;
-        }
-        let Some(thread) = self.thread.take() else {
-            return result;
-        };
-        if !matches!(
-            tokio::task::spawn_blocking(move || thread.join()).await,
-            Ok(Ok(()))
-        ) {
-            return result;
-        }
-        let mut status = self.status();
-        status.phase = Phase::Stopped;
-        status.issue = None;
-        Ok(status)
+    pub(crate) fn retirement_readback(&self) -> watch::Receiver<RetirementState> {
+        self.shared.retirement.subscribe()
     }
+
 }
 
 impl Drop for RuntimeOwner {
@@ -667,6 +653,15 @@ fn publish(shared: &Shared, phase: Phase, identity: Option<Identity>, issue: Opt
 
 type StartupSlot = Arc<Mutex<Option<oneshot::Sender<Result<(), Error>>>>>;
 
+async fn retain_unconfirmed_start(shared: &Shared, startup_slot: &StartupSlot) {
+    shared.retirement.send_replace(RetirementState::IsolationRequired);
+    if let Some(tx) = startup_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        let _ = tx.send(Err(Error::ResultUnknown));
+    }
+    // Keep the caller's original Core and protector pinned after unconfirmed cleanup.
+    std::future::pending::<()>().await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     config: RuntimeConfig,
@@ -677,7 +672,7 @@ async fn run(
     mut receive: mpsc::Receiver<Request>,
     mut stop: watch::Receiver<bool>,
     startup_slot: StartupSlot,
-) -> Result<Identity, Error> {
+) -> Result<(Identity, bool), Error> {
     let StartOptions {
         protector,
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -741,7 +736,7 @@ async fn run(
         .store(handle.network_generation(), Ordering::Release);
 
     // This is the real network runtime, retained until shutdown is awaited.
-    let running = proxy.spawn();
+    let mut running = proxy.spawn();
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let need_ready = wait_ready || external_tun.is_some();
@@ -753,13 +748,16 @@ async fn run(
         if running.wait_ready(deadline).await.is_err() {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             drop(external_tun);
-            let _ = running.shutdown().await;
-            if shared.protected_egress.swap(false, Ordering::AcqRel) {
-                let _ = handle.set_socket_protector(None);
+            shared.set_last_error(Some(ERR_RUNTIME_START_FAILED.into()));
+            if !running.retire().await.is_retired()
+                || (shared.protected_egress.load(Ordering::Acquire) && handle.set_socket_protector(None).is_err())
+            {
+                retain_unconfirmed_start(&shared, &startup_slot).await;
             }
+            shared.protected_egress.store(false, Ordering::Release);
+            drop(running);
             drop(handle);
             drop(proxy);
-            shared.set_last_error(Some(ERR_RUNTIME_START_FAILED.into()));
             return Err(Error::CoreFailure);
         }
     }
@@ -788,13 +786,16 @@ async fn run(
             .await
             .is_err()
         {
-            let _ = running.shutdown().await;
-            if shared.protected_egress.swap(false, Ordering::AcqRel) {
-                let _ = handle.set_socket_protector(None);
+            shared.set_last_error(Some(ERR_RUNTIME_TUN_FAILED.into()));
+            if !running.retire().await.is_retired()
+                || (shared.protected_egress.load(Ordering::Acquire) && handle.set_socket_protector(None).is_err())
+            {
+                retain_unconfirmed_start(&shared, &startup_slot).await;
             }
+            shared.protected_egress.store(false, Ordering::Release);
+            drop(running);
             drop(handle);
             drop(proxy);
-            shared.set_last_error(Some(ERR_RUNTIME_TUN_FAILED.into()));
             return Err(Error::CoreFailure);
         }
         shared
@@ -1178,49 +1179,47 @@ async fn run(
             .external_tun_state
             .store(ExternalTunState::Detaching as u8, Ordering::Release);
     }
-    let result = running.shutdown().await;
-    match &result {
-        Ok(()) => {
-            shared
-                .external_tun_state
-                .store(ExternalTunState::Detached as u8, Ordering::Release);
-            shared.dns_hijack.store(false, Ordering::Release);
-            shared.dns_confirmed.store(false, Ordering::Release);
-            if shared.protected_egress.swap(false, Ordering::AcqRel) {
-                let _ = handle.set_socket_protector(None);
-            }
-            // Positive final retirement clears any historical detach work error so
-            // the runtime slot can be safely reused.
-            shared.set_last_error(None);
-        }
-        Err(error) => {
-            eprintln!(
-                "[znet-mobile-runtime] proxy runtime shutdown failed: kind={}",
-                summarize_shutdown_error(error)
-            );
-            shared.dns_hijack.store(false, Ordering::Release);
-            shared.dns_confirmed.store(false, Ordering::Release);
-            // Keep external_tun_state (if Detaching) and protector pin unconfirmed on
-            // unconfirmed retirement; `RuntimeSlot` will fence the slot fail-closed.
-            shared.set_last_error(Some(ERR_RUNTIME_STOP_FAILED.into()));
-        }
+    let report = running.retire().await;
+    let had_fault = report.error().is_some();
+    if let Some(error) = report.error() {
+        eprintln!(
+            "[znet-mobile-runtime] proxy runtime shutdown failed: kind={}",
+            summarize_shutdown_error(error)
+        );
     }
     let final_identity = Identity {
         core_instance_id: proxy.engine().core_instance_id().into(),
         config_revision: shared.config_revision.load(Ordering::Acquire),
     };
+    let retired = report.is_retired()
+        && (!shared.protected_egress.load(Ordering::Acquire)
+            || handle.set_socket_protector(None).is_ok());
+    shared.dns_hijack.store(false, Ordering::Release);
+    shared.dns_confirmed.store(false, Ordering::Release);
+    if had_fault || !retired {
+        shared.set_last_error(Some(ERR_RUNTIME_STOP_FAILED.into()));
+        if !retired {
+            shared.retirement.send_replace(RetirementState::IsolationRequired);
+        }
+        publish(&shared, Phase::Failed, Some(final_identity.clone()), Some(Error::CoreFailure));
+        if !retired {
+            // The original Core and its controllers stay pinned. There is no
+            // in-process close proof left; only supervised isolation can recover.
+            std::future::pending::<()>().await;
+            unreachable!();
+        }
+    } else {
+        shared.set_last_error(None);
+    }
+    shared.external_tun_state.store(ExternalTunState::Detached as u8, Ordering::Release);
+    shared.protected_egress.store(false, Ordering::Release);
+    drop(running);
     drop(handle);
     drop(proxy);
-    publish(
-        &shared,
-        Phase::Disposing,
-        Some(final_identity.clone()),
-        None,
-    );
-    match result {
-        Ok(()) => Ok(final_identity),
-        Err(_) => Err(Error::CoreFailure),
+    if !had_fault {
+        publish(&shared, Phase::Disposing, Some(final_identity.clone()), None);
     }
+    Ok((final_identity, had_fault))
 }
 
 #[cfg(test)]
@@ -2577,38 +2576,13 @@ mod tests {
     }
 }
 #[tokio::test]
-async fn android_reuses_only_disposed_proxy_without_an_unconfirmed_tun() {
-    for tun in [ExternalTunState::Detached, ExternalTunState::Detaching] {
-        let config = RuntimeConfig::parse(
-            r#"{"inbounds":[],"route":{"rules":[],"final":{"type":"direct"}}}"#,
-        )
-        .unwrap();
-        let mut owner = RuntimeOwner::start_with_options(config, StartOptions::default())
-            .await
-            .unwrap();
-        let retired = owner.shutdown().await.unwrap();
-        // Model the same completed owner with an engine drain error instead
-        // of a clean receipt. The actual owner thread still has to join.
-        owner
-            .shared
-            .external_tun_state
-            .store(tun as u8, Ordering::Release);
-        owner
-            .shared
-            .set_last_error(Some(ERR_RUNTIME_STOP_FAILED.into()));
-        publish(
-            &owner.shared,
-            Phase::Failed,
-            retired.identity,
-            Some(Error::CoreFailure),
-        );
-        let result = owner.shutdown_android().await;
-        if tun == ExternalTunState::Detached {
-            assert_eq!(result.unwrap().phase, Phase::Stopped);
-            assert!(owner.thread.is_none());
-        } else {
-            assert!(matches!(result, Err(Error::CoreFailure)));
-            assert!(owner.thread.is_some());
-        }
-    }
+async fn shutdown_receipt_comes_from_original_owner() {
+    let config = RuntimeConfig::parse(
+        r#"{"inbounds":[],"route":{"rules":[],"final":{"type":"direct"}}}"#,
+    ).unwrap();
+    let mut owner = RuntimeOwner::start_with_options(config, StartOptions::default()).await.unwrap();
+    let proof = owner.retirement_readback();
+    assert_eq!(*proof.borrow(), RetirementState::Pending);
+    assert_eq!(owner.shutdown().await.unwrap().phase, Phase::Stopped);
+    assert_eq!(*proof.borrow(), RetirementState::Confirmed);
 }

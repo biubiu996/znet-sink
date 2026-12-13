@@ -1,3 +1,4 @@
+use crate::owner::RetirementState;
 //! Platform-independent bridge helpers and wire receipts shared by the Android JNI layer
 //! and host unit tests.
 
@@ -95,6 +96,8 @@ impl StartReceipt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopReceipt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement: Option<RetirementDisposition>,
     pub ok: bool,
     pub stopped: bool,
     pub was_running: bool,
@@ -104,6 +107,14 @@ pub struct StopReceipt {
     pub config_revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RetirementDisposition {
+    Pending,
+    Recovered,
+    IsolationRequired,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,6 +592,7 @@ pub fn owner_shutdown_to_stop_outcome(
         Ok(status) => {
             let id = status.identity.or(prev_identity);
             StopOutcome {
+                retirement: None,
                 ok: true,
                 stopped: true,
                 core_instance_id: id.as_ref().map(|i| i.core_instance_id.clone()),
@@ -592,6 +604,7 @@ pub fn owner_shutdown_to_stop_outcome(
             let detail = sanitize_last_error(last_error)
                 .unwrap_or_else(|| runtime_error_code(&error).to_owned());
             StopOutcome {
+                retirement: None,
                 ok: false,
                 stopped: false,
                 core_instance_id: prev_identity.as_ref().map(|i| i.core_instance_id.clone()),
@@ -611,8 +624,9 @@ pub enum StartWithTimeoutError<E> {
     Panicked,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct StopOutcome {
+    pub(crate) retirement: Option<tokio::sync::watch::Receiver<RetirementState>>,
     pub ok: bool,
     pub stopped: bool,
     pub core_instance_id: Option<String>,
@@ -639,15 +653,19 @@ pub enum RuntimeSlotState<R> {
         runtime: R,
     },
     Stopping(StoppingHandle),
-    /// Previous runtime shutdown returned without confirming retirement (`stopped == false`).
-    /// Keeps the slot fenced so no replacement runtime can overlap unretired resources and
-    /// subsequent stops never fabricate an empty-slot `stopped = true`.
+    /// Hold the first fault and the retired owner's readback, not a new shutdown request.
     Fenced {
         generation: u64,
         core_instance_id: Option<String>,
         config_revision: Option<String>,
         error: String,
+        retirement: Option<RetirementTicket>,
     },
+}
+
+pub struct RetirementTicket {
+    generation: u64,
+    readback: tokio::sync::watch::Receiver<RetirementState>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -756,6 +774,7 @@ impl<R: Send + 'static> RuntimeSlot<R> {
             match std::mem::replace(&mut *guard, RuntimeSlotState::Idle) {
                 RuntimeSlotState::Idle => {
                     return StopReceipt {
+                        retirement: None,
                         ok: true,
                         stopped: true,
                         was_running: false,
@@ -773,6 +792,7 @@ impl<R: Send + 'static> RuntimeSlot<R> {
                         profile_id,
                     };
                     return StopReceipt {
+                        retirement: None,
                         ok: false,
                         stopped: false,
                         was_running: true,
@@ -786,21 +806,33 @@ impl<R: Send + 'static> RuntimeSlot<R> {
                     core_instance_id,
                     config_revision,
                     error,
+                    retirement,
                 } => {
+                    // Readback is nonblocking; check and consume the proof while
+                    // still holding the same generation's slot lock.
+                    let disposition = match retirement.as_ref() {
+                        Some(ticket) if ticket.generation == generation => match *ticket.readback.borrow() {
+                            RetirementState::Confirmed => RetirementDisposition::Recovered,
+                            RetirementState::Pending if ticket.readback.has_changed().is_ok() => RetirementDisposition::Pending,
+                            _ => RetirementDisposition::IsolationRequired,
+                        },
+                        _ => RetirementDisposition::IsolationRequired,
+                    };
+                    let stopped = disposition == RetirementDisposition::Recovered;
                     let receipt = StopReceipt {
-                        ok: false,
-                        stopped: false,
+                        retirement: Some(disposition),
+                        ok: stopped,
+                        stopped,
                         was_running: true,
                         core_instance_id: core_instance_id.clone(),
                         config_revision: config_revision.clone(),
-                        error: Some(error.clone()),
+                        error: (!stopped).then(|| error.clone()),
                     };
-                    *guard = RuntimeSlotState::Fenced {
-                        generation,
-                        core_instance_id,
-                        config_revision,
-                        error,
-                    };
+                    if !stopped {
+                        *guard = RuntimeSlotState::Fenced {
+                            generation, core_instance_id, config_revision, error, retirement,
+                        };
+                    }
                     return receipt;
                 }
                 RuntimeSlotState::Stopping(stopping) => {
@@ -810,9 +842,8 @@ impl<R: Send + 'static> RuntimeSlot<R> {
                     *guard = RuntimeSlotState::Stopping(stopping);
                     (rx, core_instance_id, config_revision)
                 }
-                RuntimeSlotState::Running { runtime, .. } => {
+                RuntimeSlotState::Running { generation: stop_gen, runtime } => {
                     let (core_instance_id, config_revision) = identity_of(&runtime);
-                    let stop_gen = self.next_generation.fetch_add(1, Ordering::AcqRel);
                     let (done_tx, done_rx) =
                         tokio::sync::watch::channel::<Option<StopOutcome>>(None);
                     *guard = RuntimeSlotState::Stopping(StoppingHandle {
@@ -824,7 +855,7 @@ impl<R: Send + 'static> RuntimeSlot<R> {
                     });
                     let slot = Arc::clone(&self.state);
                     rt.spawn(async move {
-                        let outcome = shutdown_fn(runtime).await;
+                        let outcome = supervised_shutdown(runtime, shutdown_fn).await;
                         finalize_stopping_slot(&slot, stop_gen, &outcome);
                         let _ = done_tx.send(Some(outcome));
                     });
@@ -853,7 +884,7 @@ impl<R: Send + 'static> RuntimeSlot<R> {
         F: FnOnce(T) -> Fut + Send + 'static,
         Fut: Future<Output = StopOutcome> + Send + 'static,
     {
-        let stop_gen = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let stop_gen = starting_generation;
         let (done_tx, done_rx) = tokio::sync::watch::channel::<Option<StopOutcome>>(None);
         {
             let mut guard = self
@@ -875,7 +906,7 @@ impl<R: Send + 'static> RuntimeSlot<R> {
         }
         let slot = Arc::clone(&self.state);
         rt.spawn(async move {
-            let outcome = shutdown_fn(failed_runtime).await;
+            let outcome = supervised_shutdown(failed_runtime, shutdown_fn).await;
             finalize_stopping_slot(&slot, stop_gen, &outcome);
             let _ = done_tx.send(Some(outcome));
         });
@@ -891,24 +922,23 @@ impl<R: Send + 'static> RuntimeSlot<R> {
     /// channel and sets the cancellation flag; when the spawned start task
     /// eventually resolves `Ok(started)`, it immediately runs `shutdown_fn`
     /// and transitions to `Idle` only after teardown actually completes.
-    pub fn start_with_timeout<T, E, StartFut, ShutdownFn, ShutdownFut>(
+    pub fn start_with_timeout<T, StartFut, ShutdownFn, ShutdownFut>(
         &self,
         starting_generation: u64,
         rt: &tokio::runtime::Runtime,
         timeout: Duration,
         start_fut: StartFut,
         shutdown_fn: ShutdownFn,
-    ) -> Result<T, StartWithTimeoutError<E>>
+    ) -> Result<T, StartWithTimeoutError<Error>>
     where
         T: Send + 'static,
-        E: Send + 'static,
-        StartFut: Future<Output = Result<T, E>> + Send + 'static,
+        StartFut: Future<Output = Result<T, Error>> + Send + 'static,
         ShutdownFn: Fn(T) -> ShutdownFut + Send + Sync + 'static,
         ShutdownFut: Future<Output = StopOutcome> + Send + 'static,
     {
-        let stop_gen = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let stop_gen = starting_generation;
         let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (result_tx, mut result_rx) = tokio::sync::oneshot::channel::<Result<T, E>>();
+        let (result_tx, mut result_rx) = tokio::sync::oneshot::channel::<Result<T, Error>>();
         let (done_tx, done_rx) = tokio::sync::watch::channel::<Option<StopOutcome>>(None);
         let done_tx = Arc::new(done_tx);
         let shutdown_fn = Arc::new(shutdown_fn);
@@ -918,7 +948,14 @@ impl<R: Send + 'static> RuntimeSlot<R> {
         let task_done_tx = Arc::clone(&done_tx);
         let task_shutdown_fn = Arc::clone(&shutdown_fn);
         rt.spawn(async move {
-            let start_result = start_fut.await;
+            let start_result = match tokio::spawn(start_fut).await {
+                Ok(result) => result,
+                Err(_) => {
+                    fence_unconfirmed_start(&task_slot, stop_gen, "start_task_panicked");
+                    let _ = task_done_tx.send(Some(unconfirmed_stop("start_task_panicked")));
+                    return;
+                }
+            };
             let cleanup_target = {
                 let mut guard = task_slot
                     .lock()
@@ -955,8 +992,10 @@ impl<R: Send + 'static> RuntimeSlot<R> {
 
             if let Some(abandoned_result) = cleanup_target {
                 let outcome = match abandoned_result {
-                    Ok(started) => (task_shutdown_fn)(started).await,
+                    Ok(started) => supervised_shutdown(started, move |owner| task_shutdown_fn(owner)).await,
+                    Err(Error::ResultUnknown) => unconfirmed_stop("runtime_start_unconfirmed"),
                     Err(_) => StopOutcome {
+                        retirement: None,
                         ok: true,
                         stopped: true,
                         core_instance_id: None,
@@ -972,11 +1011,15 @@ impl<R: Send + 'static> RuntimeSlot<R> {
         match rt.block_on(async { tokio::time::timeout(timeout, &mut result_rx).await }) {
             Ok(Ok(Ok(started))) => Ok(started),
             Ok(Ok(Err(error))) => {
-                self.abort_start(starting_generation);
+                if error == Error::ResultUnknown {
+                    fence_unconfirmed_start(&self.state, starting_generation, "runtime_start_unconfirmed");
+                } else {
+                    self.abort_start(starting_generation);
+                }
                 Err(StartWithTimeoutError::Failed(error))
             }
             Ok(Err(_)) => {
-                self.abort_start(starting_generation);
+                fence_unconfirmed_start(&self.state, starting_generation, "start_task_panicked");
                 Err(StartWithTimeoutError::Panicked)
             }
             Err(_) => {
@@ -1004,37 +1047,17 @@ impl<R: Send + 'static> RuntimeSlot<R> {
                             Some(started)
                         }
                         Ok(Err(error)) => {
-                            if matches!(
-                                &*guard,
-                                RuntimeSlotState::Starting { generation, .. }
-                                    if *generation == starting_generation
-                            ) {
-                                *guard = RuntimeSlotState::Idle;
+                            drop(guard);
+                            if error == Error::ResultUnknown {
+                                fence_unconfirmed_start(&self.state, stop_gen, "runtime_start_unconfirmed");
+                            } else {
+                                self.abort_start(starting_generation);
                             }
-                            let _ = done_tx.send(Some(StopOutcome {
-                                ok: true,
-                                stopped: true,
-                                core_instance_id: None,
-                                config_revision: None,
-                                error: None,
-                            }));
                             return Err(StartWithTimeoutError::Failed(error));
                         }
                         Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                            if matches!(
-                                &*guard,
-                                RuntimeSlotState::Starting { generation, .. }
-                                    if *generation == starting_generation
-                            ) {
-                                *guard = RuntimeSlotState::Idle;
-                            }
-                            let _ = done_tx.send(Some(StopOutcome {
-                                ok: false,
-                                stopped: true,
-                                core_instance_id: None,
-                                config_revision: None,
-                                error: Some("start_task_panicked".to_owned()),
-                            }));
+                            drop(guard);
+                            fence_unconfirmed_start(&self.state, stop_gen, "start_task_panicked");
                             return Err(StartWithTimeoutError::Panicked);
                         }
                         Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
@@ -1060,7 +1083,7 @@ impl<R: Send + 'static> RuntimeSlot<R> {
                     let cleanup_done_tx = Arc::clone(&done_tx);
                     let cleanup_shutdown_fn = Arc::clone(&shutdown_fn);
                     rt.spawn(async move {
-                        let outcome = (cleanup_shutdown_fn)(started).await;
+                        let outcome = supervised_shutdown(started, move |owner| cleanup_shutdown_fn(owner)).await;
                         finalize_stopping_slot(&cleanup_slot, stop_gen, &outcome);
                         let _ = cleanup_done_tx.send(Some(outcome));
                     });
@@ -1068,6 +1091,43 @@ impl<R: Send + 'static> RuntimeSlot<R> {
                 Err(StartWithTimeoutError::TimedOut)
             }
         }
+    }
+}
+
+fn fence_unconfirmed_start<R>(slot: &Mutex<RuntimeSlotState<R>>, generation: u64, error: &str) {
+    let mut guard = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(&*guard, RuntimeSlotState::Starting { generation: current, .. } if *current == generation)
+        || matches!(&*guard, RuntimeSlotState::Stopping(current) if current.generation == generation)
+    {
+        *guard = RuntimeSlotState::Fenced {
+            generation,
+            core_instance_id: None,
+            config_revision: None,
+            error: error.to_owned(),
+            retirement: None,
+        };
+    }
+}
+
+async fn supervised_shutdown<T, F, Fut>(owner: T, shutdown: F) -> StopOutcome
+where
+    T: Send + 'static,
+    F: FnOnce(T) -> Fut + Send + 'static,
+    Fut: Future<Output = StopOutcome> + Send + 'static,
+{
+    tokio::spawn(async move { shutdown(owner).await })
+        .await
+        .unwrap_or_else(|_| unconfirmed_stop("stop_task_terminated_unexpectedly"))
+}
+
+fn unconfirmed_stop(error: &str) -> StopOutcome {
+    StopOutcome {
+        retirement: None,
+        ok: false,
+        stopped: false,
+        core_instance_id: None,
+        config_revision: None,
+        error: Some(error.to_owned()),
     }
 }
 
@@ -1102,7 +1162,24 @@ fn finalize_stopping_slot<R>(
             core_instance_id: outcome.core_instance_id.clone().or(fallback_id),
             config_revision: outcome.config_revision.clone().or(fallback_rev),
             error,
+            retirement: outcome.retirement.clone().map(|readback| RetirementTicket {
+                generation: stop_gen,
+                readback,
+            }),
         };
+    }
+}
+
+fn fault_disposition(outcome: &StopOutcome) -> Option<RetirementDisposition> {
+    if outcome.stopped {
+        None
+    } else if outcome.retirement.as_ref().is_some_and(|proof| {
+        *proof.borrow() != RetirementState::IsolationRequired
+            && (*proof.borrow() == RetirementState::Confirmed || proof.has_changed().is_ok())
+    }) {
+        Some(RetirementDisposition::Pending)
+    } else {
+        Some(RetirementDisposition::IsolationRequired)
     }
 }
 
@@ -1115,6 +1192,7 @@ fn await_stop_outcome(
 ) -> StopReceipt {
     if let Some(outcome) = done_rx.borrow().clone() {
         return StopReceipt {
+            retirement: fault_disposition(&outcome),
             ok: outcome.ok,
             stopped: outcome.stopped,
             was_running: true,
@@ -1138,6 +1216,7 @@ fn await_stop_outcome(
     });
     match waited {
         Ok(Ok(outcome)) => StopReceipt {
+            retirement: fault_disposition(&outcome),
             ok: outcome.ok,
             stopped: outcome.stopped,
             was_running: true,
@@ -1146,6 +1225,7 @@ fn await_stop_outcome(
             error: outcome.error,
         },
         Ok(Err(())) => StopReceipt {
+            retirement: Some(RetirementDisposition::IsolationRequired),
             ok: false,
             stopped: false,
             was_running: true,
@@ -1154,6 +1234,7 @@ fn await_stop_outcome(
             error: Some("stop_task_terminated_unexpectedly".to_owned()),
         },
         Err(_) => StopReceipt {
+            retirement: Some(RetirementDisposition::Pending),
             ok: false,
             stopped: false,
             was_running: true,
@@ -1400,6 +1481,7 @@ mod tests {
             move |id| async move {
                 let _ = release_rx.await;
                 StopOutcome {
+                    retirement: None,
                     ok: true,
                     stopped: true,
                     core_instance_id: Some(id.to_owned()),
@@ -1472,7 +1554,7 @@ mod tests {
         let shutdown_ran = Arc::new(AtomicBool::new(false));
         let shutdown_ran_clone = Arc::clone(&shutdown_ran);
 
-        let start_res: Result<&'static str, StartWithTimeoutError<&'static str>> = slot
+        let start_res: Result<&'static str, StartWithTimeoutError<Error>> = slot
             .start_with_timeout(
                 start_gen,
                 &rt,
@@ -1494,6 +1576,7 @@ mod tests {
                             let _ = rx.await;
                         }
                         StopOutcome {
+                            retirement: None,
                             ok: true,
                             stopped: true,
                             core_instance_id: Some(owner_id.to_owned()),
@@ -1610,7 +1693,7 @@ mod tests {
         };
 
         let (cleanup_done_tx, cleanup_done_rx) = tokio::sync::oneshot::channel::<()>();
-        let start_res: Result<&'static str, StartWithTimeoutError<&'static str>> = slot
+        let start_res: Result<&'static str, StartWithTimeoutError<Error>> = slot
             .start_with_timeout(
                 start_gen,
                 &rt,
@@ -1619,7 +1702,7 @@ mod tests {
                     // Simulate owner.rs delaying startup Err until running/TUN/protector
                     // cleanup and drop(executor) have fully finished.
                     let _ = cleanup_done_rx.await;
-                    Err("runtime_tun_failed")
+                    Err(Error::CoreFailure)
                 },
                 |_never_started| async move {
                     unreachable!("Err start must not invoke owner shutdown_fn")

@@ -243,9 +243,14 @@ fn detach_tun_fd<'local>(
 
 async fn shutdown_owner_outcome(mut owner: RuntimeOwner) -> StopOutcome {
     let prev_identity = owner.status().identity;
-    let shutdown_result = owner.shutdown_android().await;
+    let retirement = owner.retirement_readback();
+    let shutdown_result = owner.shutdown().await;
     let last_error = owner.evidence().last_error;
-    owner_shutdown_to_stop_outcome(shutdown_result, prev_identity, last_error.as_deref())
+    let mut outcome = owner_shutdown_to_stop_outcome(shutdown_result, prev_identity, last_error.as_deref());
+    if !outcome.stopped {
+        outcome.retirement = Some(retirement);
+    }
+    outcome
 }
 
 fn stop_active_runtime(rt: &tokio::runtime::Runtime) -> StopReceipt {
@@ -671,6 +676,7 @@ fn detach_tun_inner() -> StopReceipt {
         Ok(rt) => rt,
         Err(error) => {
             return StopReceipt {
+                retirement: None,
                 ok: false,
                 stopped: false,
                 was_running: false,
@@ -711,6 +717,7 @@ fn detach_tun_inner() -> StopReceipt {
     let (control, had_tun, core_instance_id, config_revision) = match target {
         Ok(None) => {
             return StopReceipt {
+                retirement: None,
                 ok: true,
                 stopped: true,
                 was_running: false,
@@ -722,6 +729,7 @@ fn detach_tun_inner() -> StopReceipt {
         Ok(Some(info)) => info,
         Err((code, core_instance_id, config_revision)) => {
             return StopReceipt {
+                retirement: None,
                 ok: false,
                 stopped: false,
                 was_running: true,
@@ -737,6 +745,7 @@ fn detach_tun_inner() -> StopReceipt {
         Ok(Ok(evidence)) => {
             let id = evidence.identity;
             StopReceipt {
+                retirement: None,
                 ok: true,
                 stopped: !evidence.external_tun_attached,
                 was_running: had_tun,
@@ -752,6 +761,7 @@ fn detach_tun_inner() -> StopReceipt {
             }
         }
         Ok(Err(error)) => StopReceipt {
+            retirement: None,
             ok: false,
             stopped: false,
             was_running: had_tun,
@@ -760,6 +770,7 @@ fn detach_tun_inner() -> StopReceipt {
             error: Some(runtime_error_code(&error).to_owned()),
         },
         Err(_) => StopReceipt {
+            retirement: None,
             ok: false,
             stopped: false,
             was_running: had_tun,
@@ -785,6 +796,7 @@ pub extern "system" fn Java_org_zerodenet_znetsink_nativeio_NativeVpnRuntime_nat
             let receipt = match bridge_runtime() {
                 Ok(rt) => stop_active_runtime(rt),
                 Err(error) => StopReceipt {
+                    retirement: None,
                     ok: false,
                     stopped: false,
                     was_running: false,
@@ -1300,6 +1312,7 @@ pub extern "system" fn Java_org_zerodenet_znetsink_nativeio_NativeVpnRuntime_nat
             let receipt = match bridge_runtime() {
                 Ok(rt) => stop_probe_runtime(rt),
                 Err(error) => StopReceipt {
+                    retirement: None,
                     ok: false,
                     stopped: false,
                     was_running: false,
